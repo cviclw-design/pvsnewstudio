@@ -576,6 +576,168 @@ pvcRouter.get('/bulk_calculator', requireLogin, (_req, res) => {
   res.render('bulk_pvc_calculator.html', { items });
 });
 
+pvcRouter.get('/bulk_template', requireLogin, async (_req, res) => {
+  const tenders = store.getTendersByNumberAsc();
+  const allVendors = store.getAllVendors();
+  const vendorsByTender = new Map<number, TenderVendorRecord[]>();
+  for (const v of allVendors) {
+    const list = vendorsByTender.get(v.tender_id) || [];
+    list.push(v);
+    vendorsByTender.set(v.tender_id, list);
+  }
+
+  const inputColumns = [
+    'tenderno',
+    'pono',
+    'basicrate',
+    'quantity',
+    'freightrateperunit',
+    'pvcbasedate',
+    'origdp',
+    'refixeddp',
+    'extendeddp',
+    'caldate',
+    'supdate',
+    'rateapplied',
+    'lowerrateapplicable',
+    'subsequenttenderno',
+    'lowerrate',
+    'lowerfreight',
+    'lowerbasicdate',
+    'developmentaltender',
+    'passed_amount',
+  ];
+
+  const pickDateFromMonth = (monthStr: string | undefined, day = '15'): string => {
+    if (!monthStr) return '';
+    return `${monthStr.slice(0, 7)}-${day}`;
+  };
+
+  const sampleRows: Array<Record<string, unknown>> = [];
+
+  if (tenders.length > 0) {
+    const selectedTenders = tenders.slice(0, 3);
+    for (let i = 0; i < selectedTenders.length; i++) {
+      const t = selectedTenders[i];
+      const item = t.item;
+      const tVendors = vendorsByTender.get(t.id) || [];
+      const firstVendor = tVendors[0];
+      const itemIndices = item
+        ? [...store.getItemIndices(item.id)].sort((a, b) => a.month.localeCompare(b.month))
+        : [];
+      const firstMonth = itemIndices[0]?.month;
+      const latestMonth = itemIndices[itemIndices.length - 1]?.month;
+      const midMonth = itemIndices[Math.max(0, itemIndices.length - 2)]?.month || latestMonth;
+
+      const baseDate = t.pvcbasedate || pickDateFromMonth(firstMonth, '15') || '2024-01-15';
+      const origDp = pickDateFromMonth(latestMonth, '28') || '2024-09-30';
+      const calDate = pickDateFromMonth(midMonth, '15') || '2024-08-15';
+      const supDate = i === 1 ? pickDateFromMonth(latestMonth, '25') || '2024-10-15' : pickDateFromMonth(latestMonth, '20') || '2024-09-20';
+
+      const subTender = i === 2 && tenders.length > 1 ? tenders.find((x) => x.id !== t.id && x.item_id === t.item_id) : undefined;
+
+      sampleRows.push({
+        tenderno: t.tender_no,
+        pono: firstVendor?.po_no || '',
+        basicrate: t.basicrate ?? 100000,
+        quantity: i === 0 ? 10 : i === 1 ? 5 : 8,
+        freightrateperunit: firstVendor?.freightrateperunit ?? t.freightrateperunit ?? 0,
+        pvcbasedate: baseDate,
+        origdp: origDp,
+        refixeddp: '',
+        extendeddp: i === 1 ? origDp : '',
+        caldate: calDate,
+        supdate: supDate,
+        rateapplied: i === 0 ? 'Supply Within Original DP or Refixed DP' : '',
+        lowerrateapplicable: subTender ? 'Yes' : 'No',
+        subsequenttenderno: subTender ? subTender.tender_no : '',
+        lowerrate: subTender ? subTender.basicrate ?? '' : '',
+        lowerfreight: subTender ? subTender.freightrateperunit ?? '' : '',
+        lowerbasicdate: subTender ? subTender.pvcbasedate ?? '' : '',
+        developmentaltender: 'No',
+        passed_amount: '',
+      });
+    }
+  } else {
+    sampleRows.push(
+      {
+        tenderno: 'TND-2025-001',
+        pono: 'PO-2025-0101',
+        basicrate: 250000,
+        quantity: 10,
+        freightrateperunit: 2500,
+        pvcbasedate: '2024-04-15',
+        origdp: '2025-03-31',
+        refixeddp: '',
+        extendeddp: '',
+        caldate: '2025-02-15',
+        supdate: '2025-03-10',
+        rateapplied: 'Supply Within Original DP or Refixed DP',
+        lowerrateapplicable: 'No',
+        subsequenttenderno: '',
+        lowerrate: '',
+        lowerfreight: '',
+        lowerbasicdate: '',
+        developmentaltender: 'No',
+        passed_amount: '',
+      },
+      {
+        tenderno: 'TND-2025-001',
+        pono: 'PO-2025-0102',
+        basicrate: 250000,
+        quantity: 5,
+        freightrateperunit: 2500,
+        pvcbasedate: '2024-04-15',
+        origdp: '2025-01-31',
+        refixeddp: '',
+        extendeddp: '2025-03-31',
+        caldate: '2025-02-20',
+        supdate: '2025-03-15',
+        rateapplied: 'Supply Beyond Original DP or Refixed DP',
+        lowerrateapplicable: 'No',
+        subsequenttenderno: '',
+        lowerrate: '',
+        lowerfreight: '',
+        lowerbasicdate: '',
+        developmentaltender: 'No',
+        passed_amount: '',
+      }
+    );
+  }
+
+  const referenceRows = tenders.map((t) => {
+    const pos = (vendorsByTender.get(t.id) || [])
+      .map((v) => v.po_no)
+      .filter(Boolean)
+      .join(', ');
+    return {
+      tenderno: t.tender_no,
+      item_name: t.item ? t.item.name : '',
+      basicrate: t.basicrate ?? '',
+      pvcbasedate: t.pvcbasedate ?? '',
+      freightrateperunit: t.freightrateperunit ?? '',
+      gst_rate: t.gst_rate ?? 18,
+      po_numbers: pos,
+    };
+  });
+
+  const sheets: Array<{ name: string; columns?: string[]; rows: Array<Record<string, unknown>> }> = [
+    { name: 'Bulk_PVC_Input', columns: inputColumns, rows: sampleRows },
+  ];
+  if (referenceRows.length > 0) {
+    sheets.push({
+      name: 'Reference_Tenders',
+      columns: ['tenderno', 'item_name', 'basicrate', 'pvcbasedate', 'freightrateperunit', 'gst_rate', 'po_numbers'],
+      rows: referenceRows,
+    });
+  }
+
+  const buf = await buildWorkbookBuffer(sheets);
+  res.setHeader('Content-Disposition', 'attachment; filename="Bulk_PVC_Calculation_Sample.xlsx"');
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.send(buf);
+});
+
 pvcRouter.post('/bulk_calculate', requireLogin, upload.single('data_file'), async (req, res) => {
   if (!req.file) {
     flashMessage(req, 'A data file is required.', 'danger');
@@ -702,7 +864,7 @@ pvcRouter.post('/bulk_calculate', requireLogin, upload.single('data_file'), asyn
       const pvcInput: PVCInputData = {
         basicrate: safeFloat(data.basicrate || tender.basicrate),
         quantity: safeFloat(data.quantity || 1),
-        freightrateperunit: safeFloat(data.freightrateperunit),
+        freightrateperunit: safeFloat(data.freightrateperunit || tender.freightrateperunit),
         pvcbasedate: (data.pvcbasedate as string) || tender.pvcbasedate,
         origdp: (data.origdp as string) || null,
         refixeddp: (data.refixeddp as string) || null,

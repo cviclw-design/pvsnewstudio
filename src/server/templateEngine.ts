@@ -34,6 +34,8 @@ export function buildUrlFor(endpoint: string, params: Record<string, unknown> = 
       return '/pvc/calculate';
     case 'pvc.bulk_calculator':
       return '/pvc/bulk_calculator';
+    case 'pvc.bulk_template':
+      return '/pvc/bulk_template';
     case 'pvc.bulk_calculate':
       return '/pvc/bulk_calculate';
     case 'pvc.view_calc':
