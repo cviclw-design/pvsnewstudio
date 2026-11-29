@@ -111,6 +111,8 @@ export async function loadWorkspaceFromDb(seedProvider: () => WorkspaceDataset):
         index_source: it.indexSource ?? 'IEEMA',
         components_json: it.componentsJson ?? '[]',
         custom_formula: it.customFormula ?? null,
+        gst_rate: it.gstRate ?? 18,
+        ld_on_gst_inclusive: it.ldOnGstInclusive ?? true,
       })),
       itemIndices: allIndices.map((idx) => ({
         id: idx.id,
@@ -240,6 +242,8 @@ async function seedInitialWorkspaceInDb(seed: WorkspaceDataset): Promise<void> {
           indexSource: it.index_source ?? 'IEEMA',
           componentsJson: it.components_json ?? '[]',
           customFormula: it.custom_formula ?? null,
+          gstRate: it.gst_rate ?? 18,
+          ldOnGstInclusive: it.ld_on_gst_inclusive ?? true,
         })
         .returning({ id: items.id });
       if (inserted) {
@@ -378,6 +382,8 @@ export async function commitPendingOpsToDb(ops: PendingDbOp[]): Promise<void> {
                 indexSource: it.index_source ?? 'IEEMA',
                 componentsJson: it.components_json ?? '[]',
                 customFormula: it.custom_formula ?? null,
+                gstRate: it.gst_rate ?? 18,
+                ldOnGstInclusive: it.ld_on_gst_inclusive ?? true,
               })
               .returning({ id: items.id });
             if (inserted) {
@@ -401,6 +407,8 @@ export async function commitPendingOpsToDb(ops: PendingDbOp[]): Promise<void> {
             if (op.patch.index_source !== undefined) setValues.indexSource = op.patch.index_source;
             if (op.patch.components_json !== undefined) setValues.componentsJson = op.patch.components_json;
             if (op.patch.custom_formula !== undefined) setValues.customFormula = op.patch.custom_formula;
+            if (op.patch.gst_rate !== undefined) setValues.gstRate = op.patch.gst_rate;
+            if (op.patch.ld_on_gst_inclusive !== undefined) setValues.ldOnGstInclusive = op.patch.ld_on_gst_inclusive;
             if (Object.keys(setValues).length > 0) {
               await tx.update(items).set(setValues).where(eq(items.id, targetId));
             }
@@ -726,6 +734,8 @@ export async function restoreMasterDataInDb(
               indexSource: it.index_source ?? 'IEEMA',
               componentsJson: it.components_json ?? '[]',
               customFormula: it.custom_formula ?? null,
+              gstRate: Number(it.gst_rate ?? 18),
+              ldOnGstInclusive: it.ld_on_gst_inclusive !== false,
             })
             .where(eq(items.id, match.id));
           itemIdMap.set(Number(it.id), match.id);
@@ -745,6 +755,8 @@ export async function restoreMasterDataInDb(
               indexSource: it.index_source ?? 'IEEMA',
               componentsJson: it.components_json ?? '[]',
               customFormula: it.custom_formula ?? null,
+              gstRate: Number(it.gst_rate ?? 18),
+              ldOnGstInclusive: it.ld_on_gst_inclusive !== false,
             })
             .returning({ id: items.id });
           if (inserted) {

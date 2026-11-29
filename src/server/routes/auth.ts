@@ -116,11 +116,6 @@ authRouter.post('/login', loginRateLimit, (req, res) => {
     return;
   }
 
-  // Auto-promote to admin only if zero admins exist yet
-  if (!user.is_admin && !store.hasAdmin()) {
-    store.updateUser(user.id, { is_admin: true }, user.id);
-  }
-
   req.session.userId = user.id;
 
   const token = signAuthToken(user.id);
@@ -184,7 +179,7 @@ authRouter.post('/auth/google', loginRateLimit, async (req, res) => {
           designation: isOwnerAdmin ? 'Principal Consultant' : 'Analyst',
           control_no: null,
           password_hash: bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10),
-          is_admin: isOwnerAdmin || !store.hasAdmin(),
+          is_admin: isOwnerAdmin,
         });
       } else if (isOwnerAdmin && !user.is_admin) {
         store.updateUser(user.id, { is_admin: true }, user.id);

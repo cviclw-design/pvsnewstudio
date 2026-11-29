@@ -9,10 +9,16 @@ export function getSessionSecret(): string {
   if (envSecret.length >= 16) {
     return envSecret;
   }
+  if (process.env.REQUIRE_SECRET_KEY === 'true') {
+    throw new Error(
+      'SECRET_KEY environment variable must be at least 16 characters when REQUIRE_SECRET_KEY=true.'
+    );
+  }
   if (!warnedMissingSecret) {
     warnedMissingSecret = true;
-    console.warn(
-      '[Security] SECRET_KEY is unset or shorter than 16 characters. Using an ephemeral runtime key; set SECRET_KEY in production settings so sessions survive restarts.'
+    const logFn = process.env.NODE_ENV === 'production' ? console.error : console.warn;
+    logFn(
+      '[Security] SECRET_KEY is unset or shorter than 16 characters. Using an ephemeral runtime key; set SECRET_KEY (and optionally REQUIRE_SECRET_KEY=true) in production settings so sessions survive restarts.'
     );
   }
   return EPHEMERAL_FALLBACK_SECRET;

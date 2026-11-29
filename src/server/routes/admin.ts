@@ -427,6 +427,8 @@ function parseItemFormPayload(body: Record<string, unknown>): {
     index_source: string | null;
     components_json: string;
     custom_formula: string | null;
+    gst_rate: number;
+    ld_on_gst_inclusive: boolean;
   };
 } | { ok: false; error: string } {
   const name = String(body.name || '').trim();
@@ -444,6 +446,12 @@ function parseItemFormPayload(body: Record<string, unknown>): {
   const baseLagMonths = Number.isFinite(rawBaseLag) ? Math.max(0, Math.min(12, Math.floor(rawBaseLag))) : 0;
 
   const rawFixed = body.fixed_weight !== undefined && body.fixed_weight !== '' ? Number(body.fixed_weight) : NaN;
+  const rawGst = body.gst_rate !== undefined && body.gst_rate !== '' ? Number(body.gst_rate) : 18;
+  if (!Number.isFinite(rawGst) || rawGst < 0 || rawGst > 100) {
+    return { ok: false, error: 'GST rate must be between 0% and 100%.' };
+  }
+  const gstRate = Number(rawGst.toFixed(2));
+  const ldOnGstInclusive = String(body.ld_on_gst_inclusive ?? 'true').toLowerCase() !== 'false';
 
   if (!name || !formula) {
     return { ok: false, error: 'Name and formula are required.' };
@@ -523,7 +531,31 @@ function parseItemFormPayload(body: Record<string, unknown>): {
     weightsObj.FIXED = fixedWeight;
   }
 
-  if (formula.toUpperCase() === 'CUSTOM_EXPRESSION') {
+  if (!Number.isFinite(fixedWeight) || fixedWeight < 0 || fixedWeight > 100) {
+    return { ok: false, error: 'Fixed portion must be between 0% and 100%.' };
+  }
+  for (const c of components) {
+    if (!Number.isFinite(c.weight) || c.weight < 0) {
+      return { ok: false, error: `Weight for component '${c.key}' must be 0 or greater.` };
+    }
+  }
+
+  const normFormula = formula.replace(/\s+/g, '').toUpperCase();
+  if (normFormula !== 'SIMPLE_SINGLE_INDEX' && normFormula !== 'CUSTOM_EXPRESSION') {
+    if (components.length === 0) {
+      return { ok: false, error: 'At least one variable component is required.' };
+    }
+    const varSum = components.reduce((s, c) => s + Number(c.weight || 0), 0);
+    const totalWeight = fixedWeight + varSum;
+    if (Math.abs(totalWeight - 100) > 0.01) {
+      return {
+        ok: false,
+        error: `Fixed portion (${fixedWeight}%) plus component weights (${varSum.toFixed(2)}%) equals ${totalWeight.toFixed(2)}%, but must total 100%.`,
+      };
+    }
+  }
+
+  if (normFormula === 'CUSTOM_EXPRESSION') {
     if (!customFormula) {
       return { ok: false, error: 'Custom formula expression is required.' };
     }
@@ -558,6 +590,8 @@ function parseItemFormPayload(body: Record<string, unknown>): {
       index_source: indexSource || null,
       components_json: JSON.stringify(components),
       custom_formula: customFormula || null,
+      gst_rate: gstRate,
+      ld_on_gst_inclusive: ldOnGstInclusive,
     },
   };
 }

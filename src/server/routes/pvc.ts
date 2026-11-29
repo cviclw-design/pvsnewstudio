@@ -863,7 +863,7 @@ pvcRouter.post('/bulk_calculate', requireLogin, upload.single('data_file'), asyn
 
       const pvcInput: PVCInputData = {
         basicrate: safeFloat(data.basicrate || tender.basicrate),
-        quantity: safeFloat(data.quantity || 1),
+        quantity: safeFloat(data.quantity),
         freightrateperunit: safeFloat(data.freightrateperunit || tender.freightrateperunit),
         pvcbasedate: (data.pvcbasedate as string) || tender.pvcbasedate,
         origdp: (data.origdp as string) || null,

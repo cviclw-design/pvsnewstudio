@@ -41,6 +41,8 @@ export const items = pgTable('items', {
   indexSource: text('index_source').default('IEEMA'),
   componentsJson: text('components_json').default('[]'),
   customFormula: text('custom_formula'),
+  gstRate: doublePrecision('gst_rate').notNull().default(18),
+  ldOnGstInclusive: boolean('ld_on_gst_inclusive').notNull().default(true),
 });
 
 export const itemIndices = pgTable(

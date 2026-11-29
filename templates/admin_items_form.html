@@ -75,6 +75,21 @@
                  value="{{ item.base_lag_months if item and item.base_lag_months != null else 0 }}">
         </div>
 
+        <div class="col-md-2">
+          <label class="form-label" for="gstRate">GST Rate (%)</label>
+          <input id="gstRate" type="number" step="0.01" min="0" max="100" name="gst_rate" class="form-control mono-num"
+                 value="{{ item.gst_rate if item and item.gst_rate != null else 18 }}">
+        </div>
+
+        <div class="col-md-4">
+          <label class="form-label" for="ldOnGstInclusive">LD Calculation Base</label>
+          {% set ld_incl = (item.ld_on_gst_inclusive if item and item.ld_on_gst_inclusive != null else True) %}
+          <select id="ldOnGstInclusive" name="ld_on_gst_inclusive" class="form-select">
+            <option value="true" {% if ld_incl %}selected{% endif %}>GST-Inclusive Value</option>
+            <option value="false" {% if not ld_incl %}selected{% endif %}>Pre-GST Value (Excl. GST)</option>
+          </select>
+        </div>
+
         <div class="col-md-6">
           <label class="form-label" for="indexSource">Primary Index Source</label>
           <input id="indexSource" type="text" name="index_source" class="form-control"

@@ -16,8 +16,7 @@ export function createRateLimiter(options: RateLimitOptions) {
   const { windowMs, maxAttempts, message = 'Too many attempts. Please wait a few minutes and try again.', keyPrefix = 'rl' } = options;
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    const clientIp = forwarded || req.ip || req.socket.remoteAddress || 'unknown';
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const key = `${keyPrefix}:${clientIp}`;
     const now = Date.now();
     const cutoff = now - windowMs;

@@ -119,7 +119,7 @@
                 {{ it.name }}{% if it.code %} <span class="mono-num small text-muted fw-normal">({{ it.code }})</span>{% endif %}
               </td>
               <td class="mono-num small text-primary fw-semibold">{{ it.pvc_formula_code }}</td>
-              <td class="text-center mono-num small">{{ it.lag_months if it.lag_months != null else 1 }}m</td>
+              <td class="text-center mono-num small">{{ it.lag_months if it.lag_months != null else (2 if it.pvc_formula_code == 'TRACTIONMOTOR' else 1) }}m</td>
               <td class="small text-muted">{{ it.index_source or 'IEEMA' }}</td>
             </tr>
             {% endfor %}

@@ -123,6 +123,8 @@ function createInitialState(): StoreState {
         { key: 'W', label: 'Labour / Wage', weight: 18, lag_months: 1, source: 'Labour Bureau, Govt. of India (CPI-IW)' },
       ]),
       custom_formula: null,
+      gst_rate: 18,
+      ld_on_gst_inclusive: true,
     },
     {
       id: 2,
@@ -144,6 +146,8 @@ function createInitialState(): StoreState {
         { key: 'W', label: 'Labour / Wage', weight: 15, lag_months: 2, source: 'IEEMA' },
       ]),
       custom_formula: null,
+      gst_rate: 18,
+      ld_on_gst_inclusive: true,
     },
     {
       id: 3,
@@ -165,6 +169,8 @@ function createInitialState(): StoreState {
         { key: 'W', label: 'Labour / Wage', weight: 10, lag_months: 1, source: 'IEEMA' },
       ]),
       custom_formula: null,
+      gst_rate: 18,
+      ld_on_gst_inclusive: true,
     },
   ];
 

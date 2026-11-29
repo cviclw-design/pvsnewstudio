@@ -10,7 +10,16 @@ import {
   TenderVendorRecord,
 } from './types.js';
 
+export const DEFAULT_GST_RATE = 18;
 export const GST_FACTOR = 1.18;
+
+export function getGstFactor(gstRatePct: number | null | undefined): number {
+  if (gstRatePct === null || gstRatePct === undefined || !Number.isFinite(Number(gstRatePct))) {
+    return 1 + DEFAULT_GST_RATE / 100;
+  }
+  const pct = Math.max(0, Math.min(100, Number(gstRatePct)));
+  return 1 + pct / 100;
+}
 
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const MONTH_LONG = [
@@ -447,6 +456,20 @@ export function pvcPercentDetailed(
 
   const activeComponents = formulaCode === 'SIMPLE_SINGLE_INDEX' ? components.slice(0, 1) : components;
 
+  if (
+    formulaCode !== 'SIMPLE_SINGLE_INDEX' &&
+    formulaCode !== 'CUSTOM_EXPRESSION' &&
+    activeComponents.length > 0
+  ) {
+    const varSum = activeComponents.reduce((acc, c) => acc + Number(c.weight || 0), 0);
+    const totalWeight = fixedWeight + varSum;
+    if (Math.abs(totalWeight - 100) > 0.01) {
+      throw new Error(
+        `Invalid component weights: Fixed (${fixedWeight}%) + Variable (${safeRound(varSum, 2)}%) = ${safeRound(totalWeight, 2)}%, but must equal 100%.`
+      );
+    }
+  }
+
   for (const comp of activeComponents) {
     const key = comp.key;
     const compLag = comp.lag_months !== undefined && comp.lag_months !== null ? comp.lag_months : defaultLag;
@@ -458,32 +481,42 @@ export function pvcPercentDetailed(
           ? ieemaRow(idxMap, currentDate, true, compLag)
           : ieemaRow(idxMap, currentDate, false);
 
-    if (!compBaseRow || !compCurrRow) continue;
+    if (!compBaseRow || !compCurrRow) {
+      throw new Error(`Required index month missing for component '${key}'.`);
+    }
 
     const b = compBaseRow.values[key];
     const c = compCurrRow.values[key];
     const effWeight = formulaCode === 'SIMPLE_SINGLE_INDEX' ? Math.max(0, 100 - fixedWeight) : Number(comp.weight);
 
-    let contrib: number | null = null;
-    if (b !== undefined && b !== 0 && c !== undefined) {
-      if (formulaCode === 'RATIO_MULTIPLIER') {
-        const ratioTerm = effWeight * (c / b);
-        ratioSum += ratioTerm;
-        contrib = safeRound(effWeight * ((c - b) / b), 4);
-      } else {
-        contrib = safeRound(effWeight * ((c - b) / b), 4);
-      }
-      if (contrib !== null) total += contrib;
-      customVars[key] = c;
-      customVars[key.toUpperCase()] = c;
-      customVars[`${key}0`] = b;
-      customVars[`${key.toUpperCase()}0`] = b;
-      customVars[`W_${key}`] = effWeight;
-      customVars[`W_${key.toUpperCase()}`] = effWeight;
+    if (b === undefined || b === null || !Number.isFinite(b) || b <= 0) {
+      throw new Error(
+        `Base index '${key}' for ${ymShortLabel(compBaseRow.ym)} is missing or zero. Please update Monthly Indices.`
+      );
+    }
+    if (c === undefined || c === null || !Number.isFinite(c)) {
+      throw new Error(
+        `Current index '${key}' for ${ymShortLabel(compCurrRow.ym)} is missing. Please update Monthly Indices.`
+      );
     }
 
-    row[`${key}_base`] = b !== undefined ? safeRound(b, 4) : null;
-    row[`${key}_current`] = c !== undefined ? safeRound(c, 4) : null;
+    const rawContrib = effWeight * ((c - b) / b);
+    if (formulaCode === 'RATIO_MULTIPLIER') {
+      const ratioTerm = effWeight * (c / b);
+      ratioSum += ratioTerm;
+    }
+    total += rawContrib;
+    const contrib = safeRound(rawContrib, 4);
+
+    customVars[key] = c;
+    customVars[key.toUpperCase()] = c;
+    customVars[`${key}0`] = b;
+    customVars[`${key.toUpperCase()}0`] = b;
+    customVars[`W_${key}`] = effWeight;
+    customVars[`W_${key.toUpperCase()}`] = effWeight;
+
+    row[`${key}_base`] = safeRound(b, 4);
+    row[`${key}_current`] = safeRound(c, 4);
     row[`${key}_weight`] = effWeight;
     row[`${key}_lag`] = compLag;
     row[`${key}_label`] = comp.label || key;
@@ -600,6 +633,13 @@ function igbtP1Indigenous(
   const wFE = Number(weights.FE ?? 18);
   const wIM = Number(weights.IM ?? 9);
   const wW = Number(weights.W ?? 18);
+
+  const weightTotal = Fc + wC + wAL + wFE + wIM + wW;
+  if (Math.abs(weightTotal - 100) > 0.01) {
+    throw new Error(
+      `Invalid IGBT component weights: Fixed + Variable weights equal ${safeRound(weightTotal, 2)}%, but must equal 100%.`
+    );
+  }
 
   const factor =
     Fc +
@@ -835,8 +875,10 @@ export function calculateIGBTPropulsion(
   const basicRate = safeFloat(data.basicrate || tender.basicrate);
   const pvcBaseDate = data.pvcbasedate || tender.pvcbasedate;
   const freightPerUnit = safeFloat(data.freightrateperunit || 0);
-  let quantity = safeFloat(data.quantity || 1);
-  if (quantity <= 0) quantity = 1.0;
+  const quantity = safeFloat(data.quantity);
+  if (quantity <= 0) {
+    throw new Error('Quantity must be greater than 0.');
+  }
 
   data.basicrate = basicRate;
   data.pvcbasedate = pvcBaseDate;
@@ -863,6 +905,10 @@ export function calculateIGBTPropulsion(
   const calmonth = toMonthStart(calDate);
   const schedmonth = toMonthStart(pvcScheduledDp);
 
+  const itemGstRate = tender.gst_rate ?? _item.gst_rate ?? DEFAULT_GST_RATE;
+  let lowerGstRate = itemGstRate;
+  const ldOnGstInclusive = _item.ld_on_gst_inclusive !== false;
+
   const subsequentVendorsMap = new Map<string, TenderVendorRecord>();
   if (data.subsequent_tenderid) {
     const subId = parseInt(String(data.subsequent_tenderid), 10);
@@ -870,6 +916,9 @@ export function calculateIGBTPropulsion(
     if (subTender) {
       lowerRate = safeFloat(subTender.basicrate);
       lowerBase = subTender.pvcbasedate;
+      if (subTender.gst_rate !== undefined && subTender.gst_rate !== null) {
+        lowerGstRate = subTender.gst_rate;
+      }
       data.lowerrate = lowerRate;
       data.lowerbasicdate = lowerBase;
       const subVendors = store.getTenderVendors(subTender.id);
@@ -963,22 +1012,39 @@ export function calculateIGBTPropulsion(
   }
   const pvcd1 = d1Applicable && b2Needed ? runScenario('D1', lowerRate, lowerbaseMonth, schedmonth, lowerRate, lowerbaseMonth) : null;
 
-  const withFreightGst = (baseR: number, pvcPerSet: number | null, qty: number, frt: number): number | null => {
+  const gstFactor = getGstFactor(itemGstRate);
+  const lowerGstFactor = getGstFactor(lowerGstRate);
+
+  const preGstTotal = (baseR: number, pvcPerSet: number | null, qty: number, frt: number): number | null => {
     if (pvcPerSet === null) return null;
-    return (baseR * qty + pvcPerSet * qty + frt) * GST_FACTOR;
+    return baseR * qty + pvcPerSet * qty + frt;
+  };
+  const withFreightGst = (
+    baseR: number,
+    pvcPerSet: number | null,
+    qty: number,
+    frt: number,
+    factor = gstFactor
+  ): number | null => {
+    const pre = preGstTotal(baseR, pvcPerSet, qty, frt);
+    return pre === null ? null : pre * factor;
   };
 
-  const pvcactual = withFreightGst(basicRate, pvca2, quantity, freightTotal);
-  const pvccontractual = withFreightGst(basicRate, pvcb2, quantity, freightTotal);
+  const preGstActual = preGstTotal(basicRate, pvca2, quantity, freightTotal);
+  const preGstContractual = preGstTotal(basicRate, pvcb2, quantity, freightTotal);
+  const pvcactual = preGstActual !== null ? preGstActual * gstFactor : null;
+  const pvccontractual = preGstContractual !== null ? preGstContractual * gstFactor : null;
 
-  const ldamtactual = ldapplicable && pvcactual !== null ? Math.max(pvcactual, 0) * (ldratepct / 100.0) : 0.0;
-  const ldamtcontractual = ldapplicable && pvccontractual !== null ? Math.max(pvccontractual, 0) * (ldratepct / 100.0) : 0.0;
+  const ldBaseActual = ldOnGstInclusive ? pvcactual : preGstActual;
+  const ldBaseContractual = ldOnGstInclusive ? pvccontractual : preGstContractual;
+  const ldamtactual = ldapplicable && ldBaseActual !== null ? Math.max(ldBaseActual, 0) * (ldratepct / 100.0) : 0.0;
+  const ldamtcontractual = ldapplicable && ldBaseContractual !== null ? Math.max(ldBaseContractual, 0) * (ldratepct / 100.0) : 0.0;
 
   const pvcactuallessld = pvcactual !== null ? pvcactual - ldamtactual : null;
   const pvccontractuallessld = pvccontractual !== null ? pvccontractual - ldamtcontractual : null;
 
-  const loweractual = lowerrateApplicable ? withFreightGst(lowerRate, pvcc1, quantity, lowerfreightTotal) : null;
-  const lowercontractual = d1Applicable ? withFreightGst(lowerRate, pvcd1, quantity, lowerfreightTotal) : null;
+  const loweractual = lowerrateApplicable ? withFreightGst(lowerRate, pvcc1, quantity, lowerfreightTotal, lowerGstFactor) : null;
+  const lowercontractual = d1Applicable ? withFreightGst(lowerRate, pvcd1, quantity, lowerfreightTotal, lowerGstFactor) : null;
 
   const loweractuallessld = loweractual !== null ? loweractual - ldamtactual : null;
   const lowercontractuallessld = lowercontractual !== null ? lowercontractual - ldamtcontractual : null;
@@ -1065,10 +1131,9 @@ export function calcSingleRecord(
   const pvcScheduledDate = refixeddp || origdp;
   const ldScheduledDate = extendeddp || refixeddp || origdp;
 
-  let qty = safeFloat(data.quantity);
+  const qty = safeFloat(data.quantity);
   if (qty <= 0) {
-    qty = 1.0;
-    data.quantity = 1.0;
+    throw new Error('Quantity must be greater than 0.');
   }
   const basicRate = safeFloat(data.basicrate);
   const freightPerUnit = safeFloat(data.freightrateperunit);
@@ -1077,6 +1142,16 @@ export function calcSingleRecord(
   const developmental = Boolean(data.developmentaltender);
   const rateApplied = (data.rateapplied || '').trim().toLowerCase();
   const b2Needed = !['supply before due date', 'supply within original dp or refixed dp', 'lower rate applicable within dp'].includes(rateApplied);
+
+  const linkedTender = data.tenderid ? store.getTenderById(parseInt(String(data.tenderid), 10)) : undefined;
+  const linkedSubTender = data.subsequent_tenderid
+    ? store.getTenderById(parseInt(String(data.subsequent_tenderid), 10))
+    : undefined;
+  const gstRate = linkedTender?.gst_rate ?? item?.gst_rate ?? DEFAULT_GST_RATE;
+  const lowerGstRate = linkedSubTender?.gst_rate ?? gstRate;
+  const gstFactor = getGstFactor(gstRate);
+  const lowerGstFactor = getGstFactor(lowerGstRate);
+  const ldOnGstInclusive = item?.ld_on_gst_inclusive !== false;
 
   const freightTotal = freightPerUnit * qty;
   const lowerfreightTotal = lowerFreight * qty;
@@ -1100,16 +1175,20 @@ export function calcSingleRecord(
   if (d1Applicable && b2Needed) {
     pctD1 = pvcPercent(lowerBaseDate, pvcScheduledDate, idxMap, weights, lag, opts);
     pvcpersetd1 = (lowerRate * (pctD1 || 0)) / 100.0;
-    lowercontractual = (lowerRate * qty + pvcpersetd1 * qty + lowerfreightTotal) * GST_FACTOR;
+    lowercontractual = (lowerRate * qty + pvcpersetd1 * qty + lowerfreightTotal) * lowerGstFactor;
   }
 
-  const pvcactual = (basicRate * qty * (1 + pctA2 / 100.0) + freightTotal) * GST_FACTOR;
-  const pvccontractual = pctB2 !== null ? (basicRate * qty * (1 + pctB2 / 100.0) + freightTotal) * GST_FACTOR : null;
+  const preGstActual = basicRate * qty * (1 + pctA2 / 100.0) + freightTotal;
+  const preGstContractual = pctB2 !== null ? basicRate * qty * (1 + pctB2 / 100.0) + freightTotal : null;
+  const pvcactual = preGstActual * gstFactor;
+  const pvccontractual = preGstContractual !== null ? preGstContractual * gstFactor : null;
 
   const { delaydays, ldweeks, ldratepct, ldapplicable } = calculateLD(ldScheduledDate, supplyDate, developmental);
 
-  const ldamtactual = ldapplicable ? pvcactual * (ldratepct / 100.0) : 0.0;
-  const ldamtcontractual = ldapplicable && pvccontractual !== null ? pvccontractual * (ldratepct / 100.0) : 0.0;
+  const ldBaseActual = ldOnGstInclusive ? pvcactual : preGstActual;
+  const ldBaseContractual = ldOnGstInclusive ? pvccontractual : preGstContractual;
+  const ldamtactual = ldapplicable ? Math.max(ldBaseActual, 0) * (ldratepct / 100.0) : 0.0;
+  const ldamtcontractual = ldapplicable && ldBaseContractual !== null ? Math.max(ldBaseContractual, 0) * (ldratepct / 100.0) : 0.0;
 
   const pvcactuallessld = pvcactual - ldamtactual;
   const pvccontractuallessld = pvccontractual !== null ? pvccontractual - ldamtcontractual : null;
@@ -1118,7 +1197,7 @@ export function calcSingleRecord(
   let pvcpersetc1: number | null = null;
   if (lowerrateApplicable) {
     pvcpersetc1 = (lowerRate * (pctC1 || 0)) / 100.0;
-    loweractual = (lowerRate * qty + pvcpersetc1 * qty + lowerfreightTotal) * GST_FACTOR;
+    loweractual = (lowerRate * qty + pvcpersetc1 * qty + lowerfreightTotal) * lowerGstFactor;
   }
 
   const loweractuallessld = loweractual !== null ? loweractual - ldamtactual : null;

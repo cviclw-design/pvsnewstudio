@@ -32,6 +32,8 @@ export interface ItemRecord {
   index_source?: string | null;
   components_json?: string;
   custom_formula?: string | null;
+  gst_rate?: number;
+  ld_on_gst_inclusive?: boolean;
 }
 
 export interface IndexAttachment {

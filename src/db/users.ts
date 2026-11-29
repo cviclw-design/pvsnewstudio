@@ -56,9 +56,8 @@ export async function getOrCreateFirebaseUser(
       }
     }
 
-    const allUsers = await db.select({ id: users.id, username: users.username, isAdmin: users.isAdmin }).from(users);
+    const allUsers = await db.select({ id: users.id, username: users.username }).from(users);
     const taken = new Set(allUsers.map((u) => u.username.toLowerCase()));
-    const hasAdmin = allUsers.some((u) => u.isAdmin);
     const base = emailLower.split('@')[0].replace(/[^a-z0-9_.-]/gi, '') || 'user';
     let candidate = base;
     let suffix = 1;
@@ -75,7 +74,7 @@ export async function getOrCreateFirebaseUser(
         fullName: displayName || candidate,
         designation: forceAdmin ? 'Principal Consultant' : 'Analyst',
         passwordHash: bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10),
-        isAdmin: forceAdmin || !hasAdmin,
+        isAdmin: forceAdmin,
       })
       .onConflictDoUpdate({
         target: users.uid,
