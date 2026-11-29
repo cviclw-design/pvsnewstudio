@@ -54,13 +54,14 @@ function generateMonthlyIndices(): ItemIndexRecord[] {
       const D = year >= 2024 ? 7.5 : 10.0;
       const ER_EUR = Number((84.5 + idxOffset * 0.16 + wave * 1.1).toFixed(2));
       const ER_USD = Number((77.2 + idxOffset * 0.15 + Math.cos(idxOffset * 0.25) * 0.7).toFixed(2));
+      const ER_CHF = Number((89.4 + idxOffset * 0.18 + wave * 0.9).toFixed(2));
       const ER_JPY = Number((0.62 - idxOffset * 0.001 + wave * 0.01).toFixed(4));
 
       rows.push({
         id: id++,
         item_id: 1,
         month: monthStr,
-        indices_json: JSON.stringify({ C, AL, FE, IM, W, D, ER_EUR, ER_USD, ER_JPY }),
+        indices_json: JSON.stringify({ C, AL, FE, IM, W, D, ER_EUR, ER_USD, ER_CHF, ER_JPY }),
         attachments: [],
       });
 

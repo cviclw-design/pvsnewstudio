@@ -130,8 +130,13 @@ export function getItemIndexMap(itemId: number): IndexTable {
     for (const [k, v] of Object.entries(parsed)) {
       if (v !== null && v !== undefined && v !== '') {
         const num = Number(v);
-        if (Number.isFinite(num)) nums[k] = num;
+        if (Number.isFinite(num)) {
+          nums[k] = num;
+        }
       }
+    }
+    if (nums.ER_CHF === undefined && nums.ER_SWF !== undefined) {
+      nums.ER_CHF = nums.ER_SWF;
     }
     map.set(ymKey(ym), nums);
   }
@@ -501,6 +506,26 @@ export function pvcPercentDetailed(
   return row;
 }
 
+// ── Currency & Exchange Rate Normalization ────────────────────────────────
+
+export function normalizeCurrencyCode(currencyInput: string | null | undefined, fallback = 'EUR'): string {
+  const raw = String(currencyInput || '').trim().toUpperCase();
+  if (!raw) return fallback;
+  if (raw === 'SWF' || raw === 'SFR' || raw === 'SWISS FRANC' || raw === 'SWISSFRANC') {
+    return 'CHF';
+  }
+  return raw;
+}
+
+export function normalizeIndexKey(key: string): string {
+  const trimmed = String(key || '').trim();
+  const upper = trimmed.toUpperCase();
+  if (upper === 'ER_SWF' || upper === 'ER_SFR') {
+    return 'ER_CHF';
+  }
+  return trimmed;
+}
+
 // ── IGBT Helpers ──────────────────────────────────────────────────────────
 
 function igbtIndexValues(
@@ -509,7 +534,7 @@ function igbtIndexValues(
   refMonth: YearMonth,
   currencyInput: string
 ) {
-  const currency = (currencyInput || 'EUR').toUpperCase().trim();
+  const currency = normalizeCurrencyCode(currencyInput, 'EUR');
   const ercol = `ER_${currency}`;
 
   const baseRow = ieemaRow(idxMap, baseMonth, false);
@@ -521,7 +546,10 @@ function igbtIndexValues(
   }
 
   const getVal = (row: Record<string, number>, col: string): number => {
-    const v = row[col];
+    let v = row[col];
+    if ((v === undefined || v === null) && col === 'ER_CHF') {
+      v = row.ER_SWF;
+    }
     if (v === undefined || v === null) {
       throw new Error(`Index column '${col}' is missing in the data.`);
     }
@@ -606,7 +634,7 @@ function igbtVendorScenario(
 ): { summary: IGBTVendorSummary; indexdetails: IGBTIndexDetail[]; totalPvc: number } {
   const effRate = basicRateForPvc ?? rate;
   const effOrigBase = origBaseMonth ?? baseMonth;
-  const currency = (vendor.currency || 'EUR').toUpperCase();
+  const currency = normalizeCurrencyCode(vendor.currency, 'EUR');
 
   const { baseidx, curridx, basedates, currdates } = igbtIndexValues(idxMap, baseMonth, refMonth, currency);
   let origidx = baseidx;

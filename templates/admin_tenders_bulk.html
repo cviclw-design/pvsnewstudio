@@ -240,8 +240,9 @@
   }
 
   function buildCurrencyOptionsHtml(selectedCurr) {
-    const curr = String(selectedCurr || "INR").trim().toUpperCase();
-    const list = ["INR", "EUR", "USD", "JPY", "GBP"];
+    const rawCurr = String(selectedCurr || "INR").trim().toUpperCase();
+    const curr = rawCurr === "SWF" ? "CHF" : rawCurr;
+    const list = ["INR", "EUR", "USD", "CHF", "JPY", "GBP"];
     if (curr && !list.includes(curr)) list.push(curr);
     return list.map(c => `<option value="${escHtml(c)}"${c === curr ? " selected" : ""}>${escHtml(c)}</option>`).join("");
   }

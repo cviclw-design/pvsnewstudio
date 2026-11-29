@@ -14,7 +14,13 @@ import {
 import { isSqlConfigured } from '../../db/index.js';
 import { restoreMasterDataInDb, type RestoreBackupPayload } from '../../db/repository.js';
 import { buildWorkbookBuffer, parseSpreadsheetBuffer } from '../excelHelper.js';
-import { evaluateMathExpression, parseItemComponents, safeFloat } from '../pvcEngine.js';
+import {
+  evaluateMathExpression,
+  normalizeCurrencyCode,
+  normalizeIndexKey,
+  parseItemComponents,
+  safeFloat,
+} from '../pvcEngine.js';
 import { paginate, store } from '../store.js';
 import { ComponentConfig, IndexAttachment, ItemRecord } from '../types.js';
 import { flashMessage, requireAdmin, requireLogin } from './auth.js';
@@ -276,12 +282,13 @@ function getItemExpectedKeys(item: ItemRecord): { keys: string[]; labels: Record
   }
 
   if ((item.pvc_formula_code || '').toUpperCase().includes('IGBT')) {
-    for (const extra of ['D', 'ER_EUR', 'ER_USD', 'ER_JPY']) {
+    for (const extra of ['D', 'ER_EUR', 'ER_USD', 'ER_CHF', 'ER_JPY']) {
       keySet.add(extra);
     }
     labels.D = labels.D || 'Customs Duty (%)';
     labels.ER_EUR = labels.ER_EUR || 'Exchange Rate EUR';
     labels.ER_USD = labels.ER_USD || 'Exchange Rate USD';
+    labels.ER_CHF = labels.ER_CHF || 'Exchange Rate CHF';
     labels.ER_JPY = labels.ER_JPY || 'Exchange Rate JPY';
   }
 
@@ -290,10 +297,11 @@ function getItemExpectedKeys(item: ItemRecord): { keys: string[]; labels: Record
   for (const r of existing) {
     try {
       const obj = JSON.parse(r.indices_json || '{}') as Record<string, unknown>;
-      for (const k of Object.keys(obj)) {
+      for (const rawKey of Object.keys(obj)) {
+        const k = normalizeIndexKey(rawKey);
         if (k && k.toUpperCase() !== 'FIXED') {
           keySet.add(k);
-          if (!labels[k]) labels[k] = k;
+          if (!labels[k]) labels[k] = k === 'ER_CHF' ? 'Exchange Rate CHF' : k;
         }
       }
     } catch {
@@ -362,21 +370,32 @@ function upsertMonthlyIndexValues(
   mergeMode: boolean,
   userId: number
 ): 'created' | 'updated' {
+  const normalizedValues: Record<string, number> = {};
+  for (const [k, v] of Object.entries(values)) {
+    const normKey = normalizeIndexKey(k);
+    if (normKey) normalizedValues[normKey] = v;
+  }
+
   const existing = store.getItemIndexByMonth(itemId, monthStart);
   if (existing) {
-    let nextObj: Record<string, number> = { ...values };
+    let nextObj: Record<string, number> = { ...normalizedValues };
     if (mergeMode) {
       try {
         const prevObj = JSON.parse(existing.indices_json || '{}') as Record<string, number>;
-        nextObj = { ...prevObj, ...values };
+        const normalizedPrev: Record<string, number> = {};
+        for (const [k, v] of Object.entries(prevObj)) {
+          const normKey = normalizeIndexKey(k);
+          if (normKey) normalizedPrev[normKey] = v;
+        }
+        nextObj = { ...normalizedPrev, ...normalizedValues };
       } catch {
-        nextObj = { ...values };
+        nextObj = { ...normalizedValues };
       }
     }
     store.updateItemIndex(itemId, existing.id, { month: monthStart, indices_json: JSON.stringify(nextObj) }, userId);
     return 'updated';
   }
-  store.createItemIndex({ item_id: itemId, month: monthStart, indices_json: JSON.stringify(values), attachments: [] }, userId);
+  store.createItemIndex({ item_id: itemId, month: monthStart, indices_json: JSON.stringify(normalizedValues), attachments: [] }, userId);
   return 'created';
 }
 
@@ -651,6 +670,7 @@ adminRouter.get('/items/:itemid/indices/new', requireAdmin, (req, res) => {
       template.D = 7.5;
       template.ER_EUR = 90;
       template.ER_USD = 84;
+      template.ER_CHF = 96;
     }
     defaultIndices = JSON.stringify(template);
   }
@@ -675,9 +695,16 @@ adminRouter.post('/items/:itemid/indices/new', requireAdmin, handleIndexUpload, 
     res.redirect(`/admin/items/${item.id}/indices/new`);
     return;
   }
-  const indicesjson = String(req.body.indicesjson || '').trim() || '{}';
+  let indicesjson = String(req.body.indicesjson || '').trim() || '{}';
   try {
-    JSON.parse(indicesjson);
+    const parsed = JSON.parse(indicesjson) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const normalized: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        normalized[normalizeIndexKey(k)] = v;
+      }
+      indicesjson = JSON.stringify(normalized);
+    }
   } catch {
     flashMessage(req, 'Indices must be valid JSON, e.g. {"C":100,"AL":200}.', 'danger');
     res.redirect(`/admin/items/${item.id}/indices/new`);
@@ -750,9 +777,16 @@ adminRouter.post('/items/:itemid/indices/:rowid/edit', requireAdmin, handleIndex
     res.redirect(`/admin/items/${item.id}/indices/${row.id}/edit`);
     return;
   }
-  const indicesjson = String(req.body.indicesjson || '').trim() || '{}';
+  let indicesjson = String(req.body.indicesjson || '').trim() || '{}';
   try {
-    JSON.parse(indicesjson);
+    const parsed = JSON.parse(indicesjson) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const normalized: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        normalized[normalizeIndexKey(k)] = v;
+      }
+      indicesjson = JSON.stringify(normalized);
+    }
   } catch {
     flashMessage(req, 'Indices must be valid JSON, e.g. {"C":100,"AL":200}.', 'danger');
     res.redirect(`/admin/items/${item.id}/indices/${row.id}/edit`);
@@ -1040,7 +1074,7 @@ adminRouter.post('/indices/bulk/preview', requireAdmin, handleBulkSheetUpload, a
       const cleanValues: Record<string, number> = {};
       for (const [col, val] of Object.entries(rawRow)) {
         if (col === monthKey) continue;
-        const key = col.trim();
+        const key = normalizeIndexKey(col);
         if (!key || key.toUpperCase() === 'FIXED' || key.startsWith('__EMPTY')) continue;
         if (val === '' || val === null || val === undefined) continue;
         const num = Number(String(val).replace(/,/g, '').trim());
@@ -1426,7 +1460,7 @@ function processBulkTenderVendorRows(
       const poNo = String(row.po_no ?? '').trim() || null;
       const cifVal = parseOptionalNumber(row.cif) ?? 0;
       const vFreightVal = parsedVendorFreight ?? parsedTenderFreight ?? 0;
-      const currencyVal = String(row.currency ?? '').trim().toUpperCase() || 'INR';
+      const currencyVal = normalizeCurrencyCode(String(row.currency ?? ''), 'INR');
 
       const existingVendor = store.getTenderVendorByName(tenderId, vendorName);
       if (existingVendor) {
@@ -1923,7 +1957,7 @@ adminRouter.post('/tenders/:tenderid/vendors/new', requireAdmin, (req, res) => {
   const poNo = String(req.body.pono || '').trim();
   const cif = safeFloat(req.body.cif);
   const freightrateperunit = safeFloat(req.body.freightrateperunit);
-  const currency = String(req.body.currency || '').trim();
+  const currency = normalizeCurrencyCode(String(req.body.currency || ''), '');
 
   if (!vendorName || !currency) {
     flashMessage(req, 'Vendor name and currency are required.', 'danger');
@@ -1976,7 +2010,7 @@ adminRouter.post('/tenders/:tenderid/vendors/:rowid/edit', requireAdmin, (req, r
   const poNo = String(req.body.pono || '').trim();
   const cif = safeFloat(req.body.cif);
   const freightrateperunit = safeFloat(req.body.freightrateperunit);
-  const currency = String(req.body.currency || '').trim();
+  const currency = normalizeCurrencyCode(String(req.body.currency || ''), '');
 
   if (!vendorName || !currency) {
     flashMessage(req, 'Vendor name and currency are required.', 'danger');
