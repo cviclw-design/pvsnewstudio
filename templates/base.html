@@ -81,11 +81,13 @@
                   <i class="bi bi-sliders me-2 text-muted"></i>Items &amp; Monthly Indices
                 </a>
               </li>
+              {% if current_user.is_admin %}
               <li>
                 <a class="dropdown-item" href="{{ url_for('admin.indices_bulk') }}">
                   <i class="bi bi-table me-2 text-muted"></i>Bulk Indices Update
                 </a>
               </li>
+              {% endif %}
             </ul>
           </li>
           <li class="nav-item dropdown">
@@ -98,11 +100,13 @@
                   <i class="bi bi-file-earmark-text me-2 text-muted"></i>All Tenders &amp; Vendors
                 </a>
               </li>
+              {% if current_user.is_admin %}
               <li>
                 <a class="dropdown-item" href="{{ url_for('admin.tenders_bulk') }}">
                   <i class="bi bi-cloud-upload me-2 text-muted"></i>Bulk Upload Tenders &amp; Vendors
                 </a>
               </li>
+              {% endif %}
             </ul>
           </li>
           {% if current_user.is_admin %}
@@ -128,7 +132,7 @@
                 </a>
               </li>
               <li>
-                <a class="dropdown-item" href="{{ url_for('admin.backup_now') }}">
+                <a class="dropdown-item" href="{{ url_for('admin.backups') }}">
                   <i class="bi bi-database-down me-2 text-muted"></i>Database Backups
                 </a>
               </li>
@@ -150,7 +154,9 @@
           </a>
         {% else %}
           <a class="nav-link" href="{{ url_for('auth.login') }}">Login</a>
+          {% if allow_public_registration %}
           <a class="btn btn-sm btn-primary" href="{{ url_for('auth.register') }}">Register</a>
+          {% endif %}
         {% endif %}
       </div>
     </div>
@@ -269,26 +275,45 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 
 window.openProofModal = function(url, title, mimeType, subtitle) {
+  var safeUrl = typeof url === 'string' && url.startsWith('/') && !url.startsWith('//') ? url : '';
   var titleEl = document.getElementById('proofPreviewTitle');
   var subEl = document.getElementById('proofPreviewSubtitle');
   var bodyEl = document.getElementById('proofPreviewBody');
   var dlBtn = document.getElementById('proofDownloadBtn');
-  if (!bodyEl) return;
+  if (!bodyEl || !safeUrl) return;
 
   titleEl.textContent = title || 'Index Document Proof';
   subEl.textContent = subtitle || '';
-  dlBtn.href = url;
+  var dlSep = safeUrl.indexOf('?') === -1 ? '?' : '&';
+  dlBtn.setAttribute('href', safeUrl + dlSep + 'download=1');
   dlBtn.setAttribute('download', title || 'proof-document');
 
-  var isPdf = (mimeType && mimeType.toLowerCase().indexOf('pdf') !== -1) || url.toLowerCase().endsWith('.pdf');
+  bodyEl.textContent = '';
+  var isPdf = (mimeType && mimeType.toLowerCase().indexOf('pdf') !== -1) || safeUrl.toLowerCase().endsWith('.pdf');
   if (isPdf) {
-    bodyEl.innerHTML =
-      '<iframe src="' + url + '" style="width:100%;height:76vh;border:0;display:block;" title="PDF Proof Preview"></iframe>';
+    var iframe = document.createElement('iframe');
+    iframe.src = safeUrl;
+    iframe.title = 'PDF Proof Preview';
+    iframe.style.width = '100%';
+    iframe.style.height = '76vh';
+    iframe.style.border = '0';
+    iframe.style.display = 'block';
+    bodyEl.appendChild(iframe);
   } else {
-    bodyEl.innerHTML =
-      '<div class="p-3 d-flex align-items-center justify-content-center" style="min-height:460px;background:#0f172a;">' +
-      '<img src="' + url + '" alt="' + (title || 'Index Proof') + '" style="max-width:100%;max-height:74vh;object-fit:contain;border-radius:6px;" referrerpolicy="no-referrer">' +
-      '</div>';
+    var wrap = document.createElement('div');
+    wrap.className = 'p-3 d-flex align-items-center justify-content-center';
+    wrap.style.minHeight = '460px';
+    wrap.style.background = '#0f172a';
+    var img = document.createElement('img');
+    img.src = safeUrl;
+    img.alt = title || 'Index Proof';
+    img.style.maxWidth = '100%';
+    img.style.maxHeight = '74vh';
+    img.style.objectFit = 'contain';
+    img.style.borderRadius = '6px';
+    img.setAttribute('referrerpolicy', 'no-referrer');
+    wrap.appendChild(img);
+    bodyEl.appendChild(wrap);
   }
 
   var modalEl = document.getElementById('proofPreviewModal');
@@ -297,56 +322,6 @@ window.openProofModal = function(url, title, mimeType, subtitle) {
     modal.show();
   }
 };
-
-(function() {
-  var serverToken = "{{ pvc_fallback_token or '' }}";
-  var token = serverToken;
-  try {
-    if (serverToken) {
-      sessionStorage.setItem('pvc_fallback_token', serverToken);
-    } else if (document.cookie.indexOf('pvc_ck=1') === -1) {
-      token = sessionStorage.getItem('pvc_fallback_token') || '';
-    }
-  } catch (e) {}
-
-  if (!token || document.cookie.indexOf('pvc_ck=1') !== -1) return;
-
-  function addTokenToUrl(rawHref) {
-    if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:') || rawHref.startsWith('mailto:') || rawHref.startsWith('/static/') || rawHref.startsWith('/src/')) {
-      return rawHref;
-    }
-    try {
-      var u = new URL(rawHref, window.location.origin);
-      if (u.origin !== window.location.origin) return rawHref;
-      if (u.pathname === '/login' || u.pathname === '/register') return rawHref;
-      u.searchParams.set('_t', token);
-      return u.pathname + u.search + u.hash;
-    } catch (e) {
-      return rawHref;
-    }
-  }
-
-  document.addEventListener('DOMContentLoaded', function() {
-    document.querySelectorAll('a[href]').forEach(function(a) {
-      var href = a.getAttribute('href');
-      var nextHref = addTokenToUrl(href);
-      if (nextHref !== href) a.setAttribute('href', nextHref);
-    });
-    document.querySelectorAll('form').forEach(function(form) {
-      var act = form.getAttribute('action') || window.location.pathname;
-      if (act === '/login' || act === '/register') return;
-      var nextAct = addTokenToUrl(act);
-      if (nextAct !== act) form.setAttribute('action', nextAct);
-      if (!form.querySelector('input[name="_t"]')) {
-        var inp = document.createElement('input');
-        inp.type = 'hidden';
-        inp.name = '_t';
-        inp.value = token;
-        form.appendChild(inp);
-      }
-    });
-  });
-})();
 </script>
 
 {% block extrajs %}{% endblock %}

@@ -1,4 +1,4 @@
-import { asc, eq } from 'drizzle-orm';
+import { asc, desc, eq } from 'drizzle-orm';
 import { db, isSqlConfigured } from './index.js';
 import {
   auditLogs,
@@ -74,15 +74,16 @@ export async function loadWorkspaceFromDb(seedProvider: () => WorkspaceDataset):
       await seedInitialWorkspaceInDb(seedProvider());
     }
 
-    const [allUsers, allItems, allIndices, allTenders, allVendors, allResults, allLogs] = await Promise.all([
+    const [allUsers, allItems, allIndices, allTenders, allVendors, allResults, recentLogsDesc] = await Promise.all([
       db.select().from(users).orderBy(asc(users.id)),
       db.select().from(items).orderBy(asc(items.id)),
       db.select().from(itemIndices).orderBy(asc(itemIndices.id)),
       db.select().from(tenders).orderBy(asc(tenders.id)),
       db.select().from(tenderVendors).orderBy(asc(tenderVendors.id)),
       db.select().from(pvcResults).orderBy(asc(pvcResults.id)),
-      db.select().from(auditLogs).orderBy(asc(auditLogs.id)),
+      db.select().from(auditLogs).orderBy(desc(auditLogs.id)).limit(500),
     ]);
+    const allLogs = [...recentLogsDesc].reverse();
 
     return {
       users: allUsers.map((u) => ({
@@ -179,7 +180,7 @@ export async function loadWorkspaceFromDb(seedProvider: () => WorkspaceDataset):
         scenariodetails_json: r.scenariodetailsJson,
         igbt_vendor_details_json: r.igbtVendorDetailsJson,
       })),
-      auditLogs: allLogs.slice(-1000).map((l) => ({
+      auditLogs: allLogs.map((l) => ({
         id: l.id,
         user_id: l.userId ?? null,
         action: (l.action === 'INSERT' || l.action === 'UPDATE' || l.action === 'DELETE'
@@ -659,5 +660,205 @@ export async function commitPendingOpsToDb(ops: PendingDbOp[]): Promise<void> {
   } catch (error) {
     console.error('Database transaction commit failed:', error);
     throw new Error('Failed to save changes to the database. Please try again.', { cause: error });
+  }
+}
+
+export interface RestoreBackupPayload {
+  items?: ItemRecord[];
+  item_indices?: ItemIndexRecord[];
+  tenders?: TenderMasterRecord[];
+  tender_vendors?: TenderVendorRecord[];
+}
+
+export interface RestoreSummary {
+  itemsUpserted: number;
+  indicesUpserted: number;
+  tendersUpserted: number;
+  vendorsUpserted: number;
+}
+
+/**
+ * Safely merges/restores master data (items, monthly indices, tenders, vendors)
+ * from an exported backup JSON inside a single atomic PostgreSQL transaction.
+ * Does NOT overwrite users or authentication credentials.
+ */
+export async function restoreMasterDataInDb(
+  payload: RestoreBackupPayload,
+  actorId: number | null
+): Promise<RestoreSummary> {
+  if (!isSqlConfigured()) {
+    throw new Error('Database is not configured.');
+  }
+
+  const summary: RestoreSummary = {
+    itemsUpserted: 0,
+    indicesUpserted: 0,
+    tendersUpserted: 0,
+    vendorsUpserted: 0,
+  };
+
+  try {
+    await db.transaction(async (tx) => {
+      const existingItems = await tx.select().from(items);
+      const itemIdMap = new Map<number, number>();
+
+      for (const it of payload.items || []) {
+        if (!it || !it.name) continue;
+        const match = existingItems.find(
+          (e) =>
+            (it.code && e.code && e.code.trim().toLowerCase() === it.code.trim().toLowerCase()) ||
+            e.name.trim().toLowerCase() === it.name.trim().toLowerCase()
+        );
+
+        if (match) {
+          await tx
+            .update(items)
+            .set({
+              name: String(it.name),
+              code: it.code ?? null,
+              description: it.description ?? null,
+              pvcFormulaCode: it.pvc_formula_code || 'IEEMA_WEIGHTED',
+              weightsJson: it.weights_json || '{}',
+              extraFieldsJson: it.extra_fields_json || '[]',
+              lagMonths: Number(it.lag_months ?? 1),
+              baseLagMonths: Number(it.base_lag_months ?? 0),
+              fixedWeight: Number(it.fixed_weight ?? 15),
+              indexSource: it.index_source ?? 'IEEMA',
+              componentsJson: it.components_json ?? '[]',
+              customFormula: it.custom_formula ?? null,
+            })
+            .where(eq(items.id, match.id));
+          itemIdMap.set(Number(it.id), match.id);
+        } else {
+          const [inserted] = await tx
+            .insert(items)
+            .values({
+              name: String(it.name),
+              code: it.code ?? null,
+              description: it.description ?? null,
+              pvcFormulaCode: it.pvc_formula_code || 'IEEMA_WEIGHTED',
+              weightsJson: it.weights_json || '{}',
+              extraFieldsJson: it.extra_fields_json || '[]',
+              lagMonths: Number(it.lag_months ?? 1),
+              baseLagMonths: Number(it.base_lag_months ?? 0),
+              fixedWeight: Number(it.fixed_weight ?? 15),
+              indexSource: it.index_source ?? 'IEEMA',
+              componentsJson: it.components_json ?? '[]',
+              customFormula: it.custom_formula ?? null,
+            })
+            .returning({ id: items.id });
+          if (inserted) {
+            itemIdMap.set(Number(it.id), inserted.id);
+          }
+        }
+        summary.itemsUpserted += 1;
+      }
+
+      for (const idx of payload.item_indices || []) {
+        if (!idx || !idx.month) continue;
+        const mappedItemId = itemIdMap.get(Number(idx.item_id)) ?? Number(idx.item_id);
+        if (!Number.isFinite(mappedItemId) || mappedItemId <= 0) continue;
+        await tx
+          .insert(itemIndices)
+          .values({
+            itemId: mappedItemId,
+            month: String(idx.month),
+            indicesJson: typeof idx.indices_json === 'string' ? idx.indices_json : JSON.stringify(idx.indices_json || {}),
+            attachmentsJson: JSON.stringify(Array.isArray(idx.attachments) ? idx.attachments : []),
+          })
+          .onConflictDoUpdate({
+            target: [itemIndices.itemId, itemIndices.month],
+            set: {
+              indicesJson: typeof idx.indices_json === 'string' ? idx.indices_json : JSON.stringify(idx.indices_json || {}),
+            },
+          });
+        summary.indicesUpserted += 1;
+      }
+
+      const tenderIdMap = new Map<number, number>();
+      for (const t of payload.tenders || []) {
+        if (!t || !t.tender_no) continue;
+        const mappedItemId = itemIdMap.get(Number(t.item_id)) ?? Number(t.item_id);
+        if (!Number.isFinite(mappedItemId) || mappedItemId <= 0) continue;
+        const [upserted] = await tx
+          .insert(tenders)
+          .values({
+            itemId: mappedItemId,
+            tenderNo: String(t.tender_no).trim(),
+            basicrate: Number(t.basicrate ?? 0),
+            pvcbasedate: t.pvcbasedate ?? null,
+            freightrateperunit: Number(t.freightrateperunit ?? 0),
+            gstRate: Number(t.gst_rate ?? 18),
+            createdAt: t.created_at || new Date().toISOString(),
+          })
+          .onConflictDoUpdate({
+            target: tenders.tenderNo,
+            set: {
+              itemId: mappedItemId,
+              basicrate: Number(t.basicrate ?? 0),
+              pvcbasedate: t.pvcbasedate ?? null,
+              freightrateperunit: Number(t.freightrateperunit ?? 0),
+              gstRate: Number(t.gst_rate ?? 18),
+            },
+          })
+          .returning({ id: tenders.id });
+        if (upserted) {
+          tenderIdMap.set(Number(t.id), upserted.id);
+          summary.tendersUpserted += 1;
+        }
+      }
+
+      const existingVendors = await tx.select().from(tenderVendors);
+      for (const v of payload.tender_vendors || []) {
+        if (!v || !v.vendor_name) continue;
+        const mappedTenderId = tenderIdMap.get(Number(v.tender_id)) ?? Number(v.tender_id);
+        if (!Number.isFinite(mappedTenderId) || mappedTenderId <= 0) continue;
+
+        const matchVendor = existingVendors.find(
+          (ev) =>
+            ev.tenderId === mappedTenderId &&
+            ((v.po_no && ev.poNo && ev.poNo.trim().toLowerCase() === String(v.po_no).trim().toLowerCase()) ||
+              ev.vendorName.trim().toLowerCase() === String(v.vendor_name).trim().toLowerCase())
+        );
+
+        if (matchVendor) {
+          await tx
+            .update(tenderVendors)
+            .set({
+              poNo: v.po_no ?? null,
+              vendorName: String(v.vendor_name).trim(),
+              cif: Number(v.cif ?? 0),
+              freightrateperunit: Number(v.freightrateperunit ?? 0),
+              currency: String(v.currency || 'INR').trim().toUpperCase(),
+            })
+            .where(eq(tenderVendors.id, matchVendor.id));
+        } else {
+          await tx.insert(tenderVendors).values({
+            tenderId: mappedTenderId,
+            poNo: v.po_no ?? null,
+            vendorName: String(v.vendor_name).trim(),
+            cif: Number(v.cif ?? 0),
+            freightrateperunit: Number(v.freightrateperunit ?? 0),
+            currency: String(v.currency || 'INR').trim().toUpperCase(),
+          });
+        }
+        summary.vendorsUpserted += 1;
+      }
+
+      await tx.insert(auditLogs).values({
+        userId: actorId,
+        action: 'UPDATE',
+        tableName: 'backup_restore',
+        rowId: null,
+        oldData: null,
+        newData: JSON.stringify(summary),
+        timestamp: new Date().toISOString(),
+      });
+    });
+
+    return summary;
+  } catch (error) {
+    console.error('Database backup restore failed:', error);
+    throw new Error('Failed to restore backup file into the database.', { cause: error });
   }
 }

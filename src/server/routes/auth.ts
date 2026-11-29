@@ -4,12 +4,27 @@ import bcrypt from 'bcryptjs';
 import { adminAuth } from '../../lib/firebase-admin.js';
 import { isSqlConfigured } from '../../db/index.js';
 import { getOrCreateFirebaseUser } from '../../db/users.js';
+import { createRateLimiter } from '../../middleware/rateLimit.js';
 import { store } from '../store.js';
 import { buildCookieHeader, isHttpsRequest, signAuthToken } from '../authToken.js';
 
 export const authRouter = express.Router();
 
 const userFlashQueue = new Map<number, Array<[string, string]>>();
+
+const loginRateLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 20,
+  keyPrefix: 'login',
+  message: 'Too many sign-in attempts. Please wait a few minutes before trying again.',
+});
+
+const registerRateLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 10,
+  keyPrefix: 'register',
+  message: 'Too many registration attempts. Please try again later.',
+});
 
 export function flashMessage(req: Request, message: string, category = 'info'): void {
   if (req.session) {
@@ -33,6 +48,10 @@ export function consumeUserFlashes(userId: number | null | undefined): Array<[st
 
 export function requireLogin(req: Request, res: Response, next: NextFunction): void {
   if (!res.locals.current_user?.is_authenticated) {
+    if (req.headers['x-pvc-ajax'] === '1' || req.path.startsWith('/api/')) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
     const nextUrl = encodeURIComponent(req.originalUrl || '/');
     res.redirect(`/login?next=${nextUrl}`);
     return;
@@ -42,11 +61,23 @@ export function requireLogin(req: Request, res: Response, next: NextFunction): v
 
 export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   if (!res.locals.current_user?.is_authenticated || !res.locals.current_user?.is_admin) {
+    if (req.headers['x-pvc-ajax'] === '1' || req.path.startsWith('/api/')) {
+      res.status(403).json({ ok: false, error: 'Administrator privileges required.' });
+      return;
+    }
     flashMessage(req, 'Admin access required.', 'danger');
     res.redirect('/');
     return;
   }
   next();
+}
+
+function sanitizeNextPath(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) {
+    return s;
+  }
+  return '/';
 }
 
 authRouter.get('/login', (req, res) => {
@@ -55,14 +86,19 @@ authRouter.get('/login', (req, res) => {
     return;
   }
   res.locals.request.endpoint = 'auth.login';
-  res.render('login.html');
+  const nextUrl = sanitizeNextPath(req.query.next);
+  res.render('login.html', {
+    next_url: nextUrl !== '/' ? nextUrl : '',
+    needs_admin_setup: !store.hasAdmin(),
+  });
 });
 
-authRouter.post('/login', (req, res) => {
+authRouter.post('/login', loginRateLimit, (req, res) => {
   res.locals.request.endpoint = 'auth.login';
   const username = String(req.body.username || '').trim();
   const passwordRaw = String(req.body.password || '');
   const passwordTrimmed = passwordRaw.trim();
+  const safeNext = sanitizeNextPath(req.query.next || req.body.next);
 
   const user = store.getUserByUsername(username);
   const passwordValid =
@@ -71,14 +107,16 @@ authRouter.post('/login', (req, res) => {
       (passwordTrimmed !== passwordRaw && bcrypt.compareSync(passwordTrimmed, user!.password_hash)));
 
   if (!user || !passwordValid) {
-    res.render('login.html', {
+    res.status(401).render('login.html', {
       login_error: 'Invalid username or password.',
       entered_username: username,
+      next_url: safeNext !== '/' ? safeNext : '',
+      needs_admin_setup: !store.hasAdmin(),
     });
     return;
   }
 
-  // Auto-promote to admin if there are no admins yet
+  // Auto-promote to admin only if zero admins exist yet
   if (!user.is_admin && !store.hasAdmin()) {
     store.updateUser(user.id, { is_admin: true }, user.id);
   }
@@ -90,57 +128,13 @@ authRouter.post('/login', (req, res) => {
   const maxAgeSec = 60 * 60 * 24 * 7;
 
   res.append('Set-Cookie', buildCookieHeader('pvc_auth', token, { maxAgeSec, httpOnly: true, isHttps }));
-  res.append('Set-Cookie', buildCookieHeader('pvc_ck', '1', { maxAgeSec, httpOnly: false, isHttps }));
-
-  const nextParam = String(req.query.next || req.body.next || '');
-  const safeNext = nextParam.startsWith('/') && !nextParam.startsWith('//') ? nextParam : '/';
 
   req.session.save(() => {
-    const acceptsHtml = String(req.headers.accept || '').includes('text/html');
-    if (!acceptsHtml) {
-      res.redirect(safeNext);
-      return;
-    }
-
-    // Seamless client redirect: uses clean URL if cookies stuck, or automatically appends
-    // signed fallback token ONLY if the browser blocks all third-party iframe cookies.
-    const safeNextJson = JSON.stringify(safeNext);
-    const tokenJson = JSON.stringify(token);
-    res.status(200).send(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>Signing in…</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>
-    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,sans-serif;}
-    .box{text-align:center;font-size:15px;opacity:.9;}
-  </style>
-</head>
-<body>
-  <div class="box">Signing in to PVC Calculation Studio…</div>
-  <script>
-    (function() {
-      var target = ${safeNextJson};
-      var token = ${tokenJson};
-      var hasCookie = document.cookie.indexOf('pvc_ck=1') !== -1;
-      if (hasCookie) {
-        try { sessionStorage.removeItem('pvc_fallback_token'); } catch (e) {}
-        window.location.replace(target);
-      } else {
-        try { sessionStorage.setItem('pvc_fallback_token', token); } catch (e) {}
-        var sep = target.indexOf('?') === -1 ? '?' : '&';
-        window.location.replace(target + sep + '_t=' + encodeURIComponent(token));
-      }
-    })();
-  </script>
-  <noscript><meta http-equiv="refresh" content="0;url=${safeNext}"></noscript>
-</body>
-</html>`);
+    res.redirect(safeNext);
   });
 });
 
-authRouter.post('/auth/google', async (req, res) => {
+authRouter.post('/auth/google', loginRateLimit, async (req, res) => {
   const idToken = String(req.body?.idToken || '').trim();
   if (!idToken) {
     res.status(400).json({ ok: false, error: 'Missing Google ID token.' });
@@ -206,34 +200,47 @@ authRouter.post('/auth/google', async (req, res) => {
     const maxAgeSec = 60 * 60 * 24 * 7;
 
     res.append('Set-Cookie', buildCookieHeader('pvc_auth', token, { maxAgeSec, httpOnly: true, isHttps }));
-    res.append('Set-Cookie', buildCookieHeader('pvc_ck', '1', { maxAgeSec, httpOnly: false, isHttps }));
 
-    const nextParam = String(req.body?.next || '');
-    const safeNext = nextParam.startsWith('/') && !nextParam.startsWith('//') ? nextParam : '/';
+    const safeNext = sanitizeNextPath(req.body?.next);
 
     req.session.save(() => {
       res.json({
         ok: true,
+        redirect: safeNext,
         redirectUrl: safeNext,
-        fallbackToken: token,
         user: { id: userId, username, is_admin: isAdmin },
       });
     });
   } catch (err) {
+    console.error('[Google Auth Error]', err);
     res.status(401).json({
       ok: false,
-      error: err instanceof Error ? err.message : 'Google sign-in verification failed.',
+      error: 'Google sign-in verification failed. Please try again.',
     });
   }
 });
 
-authRouter.get('/register', (_req, res) => {
+authRouter.get('/register', (req, res) => {
   res.locals.request.endpoint = 'auth.register';
-  res.render('register.html');
+  const allowRegistration = process.env.ALLOW_PUBLIC_REGISTRATION === 'true' || !store.hasAdmin();
+  if (!allowRegistration) {
+    flashMessage(req, 'Self-registration is disabled. Sign in with Google or ask an administrator to create an account.', 'info');
+    res.redirect('/login');
+    return;
+  }
+  res.render('register.html', { is_first_admin_setup: !store.hasAdmin() });
 });
 
-authRouter.post('/register', (req, res) => {
+authRouter.post('/register', registerRateLimit, (req, res) => {
   res.locals.request.endpoint = 'auth.register';
+  const isFirstAdminSetup = !store.hasAdmin();
+  const allowRegistration = process.env.ALLOW_PUBLIC_REGISTRATION === 'true' || isFirstAdminSetup;
+  if (!allowRegistration) {
+    flashMessage(req, 'Self-registration is disabled. Contact an administrator.', 'danger');
+    res.redirect('/login');
+    return;
+  }
+
   const username = String(req.body.username || '').trim();
   const password = String(req.body.password || '');
   const email = String(req.body.email || '').trim();
@@ -243,12 +250,17 @@ authRouter.post('/register', (req, res) => {
   const controlNo = String(req.body.controlno || '').trim();
 
   if (!username || !password) {
-    flashMessage(req, 'Username and password are required', 'danger');
+    flashMessage(req, 'Username and password are required.', 'danger');
+    res.redirect('/register');
+    return;
+  }
+  if (password.length < 8) {
+    flashMessage(req, 'Password must be at least 8 characters long.', 'danger');
     res.redirect('/register');
     return;
   }
   if (store.getUserByUsername(username)) {
-    flashMessage(req, 'Username already taken', 'danger');
+    flashMessage(req, 'Username already taken.', 'danger');
     res.redirect('/register');
     return;
   }
@@ -261,24 +273,27 @@ authRouter.post('/register', (req, res) => {
     designation: designation || null,
     control_no: controlNo || null,
     password_hash: bcrypt.hashSync(password, 10),
-    is_admin: !store.hasAdmin(),
+    is_admin: isFirstAdminSetup,
   });
 
-  flashMessage(req, 'Account created. Please log in.', 'success');
+  flashMessage(
+    req,
+    isFirstAdminSetup ? 'Admin account created. Please sign in.' : 'Account created. Please sign in.',
+    'success'
+  );
   res.redirect('/login');
 });
 
 authRouter.get('/logout', (req, res) => {
   const isHttps = isHttpsRequest(req);
-  if (req.session) {
-    req.session.userId = undefined;
-  }
-  res.append('Set-Cookie', buildCookieHeader('pvc_auth', '', { maxAgeSec: 0, httpOnly: true, isHttps }));
-  res.append('Set-Cookie', buildCookieHeader('pvc_ck', '', { maxAgeSec: 0, httpOnly: false, isHttps }));
-  const acceptsHtml = String(req.headers.accept || '').includes('text/html');
-  if (!acceptsHtml) {
+  const finish = () => {
+    res.append('Set-Cookie', buildCookieHeader('pvc_auth', '', { maxAgeSec: 0, httpOnly: true, isHttps }));
+    res.append('Set-Cookie', buildCookieHeader('pvc_session', '', { maxAgeSec: 0, httpOnly: true, isHttps }));
     res.redirect('/login');
-    return;
+  };
+  if (req.session) {
+    req.session.destroy(() => finish());
+  } else {
+    finish();
   }
-  res.status(200).send(`<!doctype html><html><head><meta charset="utf-8"><title>Signed out</title></head><body><script>try{sessionStorage.removeItem('pvc_fallback_token');}catch(e){}window.location.replace('/login');</script></body></html>`);
 });

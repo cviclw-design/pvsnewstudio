@@ -15,9 +15,11 @@
     <a href="{{ url_for('admin.tenders_list') }}" class="btn btn-outline-secondary">
       <i class="bi bi-arrow-left me-1"></i>Back to Tenders
     </a>
+    {% if current_user and current_user.is_admin %}
     <a href="{{ url_for('admin.tender_vendors_new', tenderid=tender.id) }}" class="btn btn-primary">
       <i class="bi bi-plus-circle me-1"></i>Add Vendor
     </a>
+    {% endif %}
   </div>
 </div>
 
@@ -34,7 +36,9 @@
             <th class="text-end">Original CIF</th>
             <th class="text-end">Freight / Unit (₹)</th>
             <th class="text-center">Currency</th>
+            {% if current_user and current_user.is_admin %}
             <th class="text-end" style="width: 170px;">Actions</th>
+            {% endif %}
           </tr>
         </thead>
         <tbody>
@@ -46,6 +50,7 @@
             <td class="text-end mono-num">{{ pyfmt("{:,.2f}", v.cif | float(0)) }}</td>
             <td class="text-end mono-num">₹{{ pyfmt("{:,.2f}", v.freightrateperunit | float(0)) }}</td>
             <td class="text-center mono-num fw-semibold text-primary">{{ v.currency }}</td>
+            {% if current_user and current_user.is_admin %}
             <td class="text-end text-nowrap">
               <a href="{{ url_for('admin.tender_vendors_edit', tenderid=tender.id, rowid=v.id) }}"
                  class="btn btn-sm btn-outline-secondary me-1">
@@ -60,6 +65,7 @@
                 </button>
               </form>
             </td>
+            {% endif %}
           </tr>
           {% endfor %}
         </tbody>
@@ -72,9 +78,11 @@
   <div class="card-body text-center py-5">
     <i class="bi bi-building fs-2 text-muted d-block mb-2"></i>
     <h6 class="fw-bold mb-3">No vendors configured for this tender</h6>
+    {% if current_user and current_user.is_admin %}
     <a href="{{ url_for('admin.tender_vendors_new', tenderid=tender.id) }}" class="btn btn-primary btn-sm">
       <i class="bi bi-plus-circle me-1"></i>Add Vendor
     </a>
+    {% endif %}
   </div>
 </div>
 {% endif %}

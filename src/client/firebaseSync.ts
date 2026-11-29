@@ -26,6 +26,19 @@ function hideGoogleError(): void {
   }
 }
 
+function getNextRedirectTarget(): string {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const next = (params.get('next') || '').trim();
+    if (next.startsWith('/') && !next.startsWith('//')) {
+      return next;
+    }
+  } catch {
+    // ignore
+  }
+  return '/';
+}
+
 async function handleGoogleSignIn(btn: HTMLButtonElement): Promise<void> {
   hideGoogleError();
   const originalHtml = btn.innerHTML;
@@ -38,6 +51,7 @@ async function handleGoogleSignIn(btn: HTMLButtonElement): Promise<void> {
     provider.setCustomParameters({ prompt: 'select_account' });
     const cred = await signInWithPopup(auth, provider);
     const idToken = await cred.user.getIdToken(true);
+    const nextPath = getNextRedirectTarget();
 
     const resp = await fetch('/auth/google', {
       method: 'POST',
@@ -46,13 +60,14 @@ async function handleGoogleSignIn(btn: HTMLButtonElement): Promise<void> {
         Authorization: `Bearer ${idToken}`,
       },
       credentials: 'same-origin',
-      body: JSON.stringify({ idToken }),
+      body: JSON.stringify({ idToken, next: nextPath }),
     });
 
     const data = (await resp.json().catch(() => ({}))) as {
       ok?: boolean;
       error?: string;
       redirect?: string;
+      redirectUrl?: string;
     };
 
     if (!resp.ok || !data.ok) {
@@ -62,7 +77,8 @@ async function handleGoogleSignIn(btn: HTMLButtonElement): Promise<void> {
       return;
     }
 
-    window.location.assign(data.redirect || '/');
+    const destination = data.redirectUrl || data.redirect || nextPath || '/';
+    window.location.assign(destination);
   } catch (err: unknown) {
     const code =
       err && typeof err === 'object' && 'code' in err

@@ -68,6 +68,8 @@ export function buildUrlFor(endpoint: string, params: Record<string, unknown> = 
       return '/admin/indices/bulk/save';
     case 'admin.indices_bulk_upload':
       return '/admin/indices/bulk/upload';
+    case 'admin.indices_bulk_preview':
+      return '/admin/indices/bulk/preview';
     case 'admin.indices_bulk_template':
       if (params.itemid !== undefined && params.itemid !== null && params.itemid !== '') {
         q.set('itemid', String(params.itemid));
@@ -83,6 +85,8 @@ export function buildUrlFor(endpoint: string, params: Record<string, unknown> = 
       return '/admin/tenders/bulk/save';
     case 'admin.tenders_bulk_upload':
       return '/admin/tenders/bulk/upload';
+    case 'admin.tenders_bulk_preview':
+      return '/admin/tenders/bulk/preview';
     case 'admin.tenders_bulk_template':
       return '/admin/tenders/bulk/template';
     case 'admin.tenders_new':
@@ -116,8 +120,12 @@ export function buildUrlFor(endpoint: string, params: Record<string, unknown> = 
       return `/admin/calculations/${params.calcid}/delete`;
     case 'admin.audit_logs_list':
       return '/admin/audit_logs';
+    case 'admin.backups':
+      return '/admin/backups';
     case 'admin.backup_now':
       return '/admin/backup_now';
+    case 'admin.backup_restore':
+      return '/admin/backup_restore';
     default:
       return '/';
   }

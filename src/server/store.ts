@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import fs from 'fs';
 import bcrypt from 'bcryptjs';
 import { isSqlConfigured } from '../db/index.js';
@@ -84,33 +85,21 @@ function generateMonthlyIndices(): ItemIndexRecord[] {
 }
 
 function createInitialState(): StoreState {
-  const adminHash = bcrypt.hashSync('admin123', 10);
-  const userHash = bcrypt.hashSync('user123', 10);
-
-  const users: UserRecord[] = [
-    {
+  const envAdminPassword = String(process.env.ADMIN_PASSWORD || '').trim();
+  const users: UserRecord[] = [];
+  if (envAdminPassword) {
+    users.push({
       id: 1,
       username: 'admin',
       full_name: 'C. P. Chauhan',
-      email: 'admin@pvcstudio.local',
+      email: 'cviclw@gmail.com',
       contact_no: null,
       designation: 'Principal Consultant',
       control_no: 'PVC-001',
-      password_hash: adminHash,
+      password_hash: bcrypt.hashSync(envAdminPassword, 10),
       is_admin: true,
-    },
-    {
-      id: 2,
-      username: 'operator',
-      full_name: 'Costing Analyst',
-      email: 'operator@pvcstudio.local',
-      contact_no: null,
-      designation: 'Accounts & Costing Analyst',
-      control_no: 'PVC-002',
-      password_hash: userHash,
-      is_admin: false,
-    },
-  ];
+    });
+  }
 
   const items: ItemRecord[] = [
     {
@@ -309,13 +298,23 @@ function createInitialState(): StoreState {
   };
 }
 
+const requestOpsStorage = new AsyncLocalStorage<PendingDbOp[]>();
+
 class MemoryStore {
   private state: StoreState;
-  private pendingDbOps: PendingDbOp[] = [];
+  private fallbackPendingDbOps: PendingDbOp[] = [];
   private loadInFlight: Promise<void> | null = null;
 
   constructor() {
     this.state = isSqlConfigured() ? createInitialState() : this.load();
+  }
+
+  private get pendingDbOps(): PendingDbOp[] {
+    return requestOpsStorage.getStore() ?? this.fallbackPendingDbOps;
+  }
+
+  public runWithRequestScope<T>(fn: () => T): T {
+    return requestOpsStorage.run([], fn);
   }
 
   private load(): StoreState {
@@ -411,11 +410,12 @@ class MemoryStore {
   }
 
   public async flushDbWrites(): Promise<void> {
-    if (!isSqlConfigured() || this.pendingDbOps.length === 0) {
-      this.pendingDbOps = [];
+    const queue = this.pendingDbOps;
+    if (!isSqlConfigured() || queue.length === 0) {
+      queue.length = 0;
       return;
     }
-    const ops = this.pendingDbOps.splice(0, this.pendingDbOps.length);
+    const ops = queue.splice(0, queue.length);
     await commitPendingOpsToDb(ops);
     this.recomputeNextIds();
   }
@@ -469,6 +469,10 @@ class MemoryStore {
 
   hasAdmin(): boolean {
     return this.state.users.some((u) => u.is_admin);
+  }
+
+  hasAnyUsers(): boolean {
+    return this.state.users.length > 0;
   }
 
   createUser(input: Omit<UserRecord, 'id'>, actorId: number | null = null): UserRecord {

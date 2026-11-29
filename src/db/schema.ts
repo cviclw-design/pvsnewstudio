@@ -2,12 +2,15 @@ import { relations } from 'drizzle-orm';
 import {
   boolean,
   doublePrecision,
+  index,
   integer,
+  jsonb,
   pgTable,
   serial,
   text,
   timestamp,
   uniqueIndex,
+  varchar,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -52,6 +55,24 @@ export const itemIndices = pgTable(
     attachmentsJson: text('attachments_json').notNull().default('[]'),
   },
   (table) => [uniqueIndex('item_indices_item_month_uidx').on(table.itemId, table.month)]
+);
+
+export const indexAttachments = pgTable(
+  'index_attachments',
+  {
+    id: serial('id').primaryKey(),
+    attachmentUid: text('attachment_uid').notNull().unique(),
+    indexId: integer('index_id')
+      .references(() => itemIndices.id, { onDelete: 'cascade' })
+      .notNull(),
+    originalName: text('original_name').notNull(),
+    mimeType: text('mime_type').notNull(),
+    fileType: text('file_type').notNull(),
+    sizeBytes: integer('size_bytes').notNull().default(0),
+    contentBase64: text('content_base64').notNull(),
+    uploadedAt: text('uploaded_at').notNull(),
+  },
+  (table) => [index('index_attachments_index_id_idx').on(table.indexId)]
 );
 
 export const tenders = pgTable('tenders', {
@@ -137,6 +158,16 @@ export const auditLogs = pgTable('audit_logs', {
   timestamp: text('timestamp').notNull(),
 });
 
+export const userSessions = pgTable(
+  'user_sessions',
+  {
+    sid: varchar('sid', { length: 255 }).primaryKey(),
+    sess: jsonb('sess').notNull(),
+    expire: timestamp('expire', { precision: 6 }).notNull(),
+  },
+  (table) => [index('IDX_user_sessions_expire').on(table.expire)]
+);
+
 export const usersRelations = relations(users, ({ many }) => ({
   pvcResults: many(pvcResults),
 }));
@@ -147,10 +178,18 @@ export const itemsRelations = relations(items, ({ many }) => ({
   pvcResults: many(pvcResults),
 }));
 
-export const itemIndicesRelations = relations(itemIndices, ({ one }) => ({
+export const itemIndicesRelations = relations(itemIndices, ({ one, many }) => ({
   item: one(items, {
     fields: [itemIndices.itemId],
     references: [items.id],
+  }),
+  attachments: many(indexAttachments),
+}));
+
+export const indexAttachmentsRelations = relations(indexAttachments, ({ one }) => ({
+  itemIndex: one(itemIndices, {
+    fields: [indexAttachments.indexId],
+    references: [itemIndices.id],
   }),
 }));
 

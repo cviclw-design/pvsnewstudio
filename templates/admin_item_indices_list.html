@@ -11,12 +11,14 @@
     <a href="{{ url_for('admin.items_list') }}" class="btn btn-outline-secondary btn-sm">
       <i class="bi bi-arrow-left me-1"></i>Back
     </a>
+    {% if current_user and current_user.is_admin %}
     <a href="{{ url_for('admin.indices_bulk', itemid=item.id) }}" class="btn btn-outline-primary btn-sm">
       <i class="bi bi-table me-1"></i>Bulk Update
     </a>
     <a href="{{ url_for('admin.item_indices_new', itemid=item.id) }}" class="btn btn-primary btn-sm">
       <i class="bi bi-plus-circle me-1"></i>Add Month
     </a>
+    {% endif %}
   </div>
 </div>
 
@@ -30,7 +32,9 @@
             <th style="width: 110px;" data-sort="text">Month</th>
             <th>Indices</th>
             <th style="width: 240px;">Proofs (PDF / Image)</th>
+            {% if current_user and current_user.is_admin %}
             <th class="text-end" style="width: 160px;">Actions</th>
+            {% endif %}
           </tr>
         </thead>
         <tbody>
@@ -72,6 +76,7 @@
                 <span class="small text-muted">—</span>
               {% endif %}
             </td>
+            {% if current_user and current_user.is_admin %}
             <td class="text-end text-nowrap">
               <a href="{{ url_for('admin.item_indices_edit', itemid=item.id, rowid=r.id) }}"
                  class="btn btn-sm btn-outline-secondary me-1">
@@ -86,6 +91,7 @@
                 </button>
               </form>
             </td>
+            {% endif %}
           </tr>
           {% endfor %}
         </tbody>

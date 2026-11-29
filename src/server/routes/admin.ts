@@ -4,7 +4,16 @@ import path from 'path';
 import express, { NextFunction, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import multer from 'multer';
-import * as XLSX from 'xlsx';
+import {
+  deleteAttachmentFromDb,
+  getAttachmentBinaryFromDb,
+  saveIndexAttachmentsInDb,
+  verifyAttachmentMagicBytes,
+  type PendingAttachmentUpload,
+} from '../../db/attachments.js';
+import { isSqlConfigured } from '../../db/index.js';
+import { restoreMasterDataInDb, type RestoreBackupPayload } from '../../db/repository.js';
+import { buildWorkbookBuffer, parseSpreadsheetBuffer } from '../excelHelper.js';
 import { evaluateMathExpression, parseItemComponents, safeFloat } from '../pvcEngine.js';
 import { paginate, store } from '../store.js';
 import { ComponentConfig, IndexAttachment, ItemRecord } from '../types.js';
@@ -15,7 +24,6 @@ export const adminRouter = express.Router();
 adminRouter.use(requireLogin);
 
 const UPLOAD_DIR = path.resolve(process.cwd(), 'static/uploads/indices');
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const ALLOWED_MIMES: Record<string, { ext: string; type: 'image' | 'pdf' }> = {
   'application/pdf': { ext: '.pdf', type: 'pdf' },
@@ -26,19 +34,8 @@ const ALLOWED_MIMES: Record<string, { ext: string; type: 'image' | 'pdf' }> = {
 };
 
 const indexUpload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => {
-      fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-      cb(null, UPLOAD_DIR);
-    },
-    filename: (_req, file, cb) => {
-      const meta = ALLOWED_MIMES[file.mimetype];
-      const ext = meta ? meta.ext : path.extname(file.originalname).toLowerCase() || '.bin';
-      const safeId = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
-      cb(null, `${safeId}${ext}`);
-    },
-  }),
-  limits: { fileSize: 15 * 1024 * 1024, files: 5 },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 5 },
   fileFilter: (_req, file, cb) => {
     if (ALLOWED_MIMES[file.mimetype]) {
       cb(null, true);
@@ -46,6 +43,11 @@ const indexUpload = multer({
       cb(new Error('Only PDF and image files (PNG, JPG, WEBP, GIF) are allowed.'));
     }
   },
+});
+
+const backupJsonUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024, files: 1 },
 });
 
 function handleIndexUpload(req: Request, res: Response, next: NextFunction): void {
@@ -59,23 +61,89 @@ function handleIndexUpload(req: Request, res: Response, next: NextFunction): voi
   });
 }
 
-function filesToAttachments(files: Express.Multer.File[] | undefined): IndexAttachment[] {
-  if (!files || !files.length) return [];
+function filesToPendingAttachments(files: Express.Multer.File[] | undefined): {
+  uploads: PendingAttachmentUpload[];
+  rejected: string[];
+} {
+  if (!files || !files.length) return { uploads: [], rejected: [] };
   const now = new Date().toISOString();
-  return files.map((f) => {
+  const uploads: PendingAttachmentUpload[] = [];
+  const rejected: string[] = [];
+
+  for (const f of files) {
     const meta = ALLOWED_MIMES[f.mimetype];
-    return {
-      id: crypto.randomBytes(8).toString('hex'),
-      original_name: f.originalname,
-      stored_name: f.filename,
-      mime_type: f.mimetype,
-      file_type: meta ? meta.type : f.mimetype.includes('pdf') ? 'pdf' : 'image',
-      size: f.size,
-      url: `/static/uploads/indices/${f.filename}`,
-      uploaded_at: now,
-    };
-  });
+    if (!meta || !f.buffer || !verifyAttachmentMagicBytes(f.buffer, f.mimetype)) {
+      rejected.push(f.originalname);
+      continue;
+    }
+    const uid = crypto.randomBytes(12).toString('hex');
+    const safeStoredName = `${uid}${meta.ext}`;
+    uploads.push({
+      buffer: f.buffer,
+      meta: {
+        id: uid,
+        original_name: path.basename(f.originalname).slice(0, 180),
+        stored_name: safeStoredName,
+        mime_type: f.mimetype,
+        file_type: meta.type,
+        size: f.size,
+        url: `/admin/attachments/${uid}`,
+        uploaded_at: now,
+      },
+    });
+  }
+  return { uploads, rejected };
 }
+
+// Authenticated proof document download / inline preview route (Cloud SQL PostgreSQL backed)
+adminRouter.get('/attachments/:attid', async (req, res) => {
+  const attId = String(req.params.attid || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!attId) {
+    res.status(404).send('Document not found');
+    return;
+  }
+
+  try {
+    const stored = await getAttachmentBinaryFromDb(attId);
+    if (stored) {
+      const safeName = stored.originalName.replace(/["\r\n]/g, '_');
+      const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+      res.setHeader('Content-Type', stored.mimeType);
+      res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(stored.buffer);
+      return;
+    }
+  } catch (err) {
+    console.error('[Attachment Load Error]', err);
+    res.status(500).send('Unable to load document');
+    return;
+  }
+
+  // Fallback for any legacy disk-stored attachment metadata
+  const allItems = store.getItems();
+  for (const it of allItems) {
+    const indices = store.getItemIndices(it.id, 'desc');
+    for (const row of indices) {
+      const hit = (row.attachments || []).find((a) => a.id === attId);
+      if (hit && hit.stored_name) {
+        const resolved = path.resolve(UPLOAD_DIR, path.basename(hit.stored_name));
+        if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
+          const safeName = hit.original_name.replace(/["\r\n]/g, '_');
+          const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+          res.setHeader('Content-Type', hit.mime_type || 'application/octet-stream');
+          res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"`);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.sendFile(resolved);
+          return;
+        }
+      }
+    }
+  }
+
+  res.status(404).send('Document not found');
+});
 
 function normalizeMonthStart(dateStr: string): string | null {
   const s = String(dateStr || '').trim();
@@ -558,7 +626,7 @@ adminRouter.get('/items/:itemid/indices', (req, res) => {
   });
 });
 
-adminRouter.get('/items/:itemid/indices/new', (req, res) => {
+adminRouter.get('/items/:itemid/indices/new', requireAdmin, (req, res) => {
   res.locals.request.endpoint = 'admin.item_indices_new';
   const item = store.getItemById(parseInt(req.params.itemid, 10));
   if (!item) {
@@ -595,7 +663,7 @@ adminRouter.get('/items/:itemid/indices/new', (req, res) => {
   });
 });
 
-adminRouter.post('/items/:itemid/indices/new', handleIndexUpload, (req, res) => {
+adminRouter.post('/items/:itemid/indices/new', requireAdmin, handleIndexUpload, async (req, res) => {
   const item = store.getItemById(parseInt(req.params.itemid, 10));
   if (!item) {
     res.status(404).send('Item not found');
@@ -621,11 +689,22 @@ adminRouter.post('/items/:itemid/indices/new', handleIndexUpload, (req, res) => 
     return;
   }
 
-  const attachments = filesToAttachments(req.files as Express.Multer.File[] | undefined);
-  store.createItemIndex(
+  const { uploads, rejected } = filesToPendingAttachments(req.files as Express.Multer.File[] | undefined);
+  if (rejected.length > 0) {
+    flashMessage(req, `Rejected invalid file(s): ${rejected.join(', ')}. Only valid PDF/image files are permitted.`, 'danger');
+    res.redirect(`/admin/items/${item.id}/indices/new`);
+    return;
+  }
+
+  const attachments = uploads.map((u) => u.meta);
+  const createdRow = store.createItemIndex(
     { item_id: item.id, month, indices_json: indicesjson, attachments },
     res.locals.current_user.id
   );
+  await store.flushDbWrites();
+  if (uploads.length > 0 && isSqlConfigured()) {
+    await saveIndexAttachmentsInDb(createdRow.id, uploads);
+  }
   flashMessage(
     req,
     attachments.length
@@ -636,7 +715,7 @@ adminRouter.post('/items/:itemid/indices/new', handleIndexUpload, (req, res) => 
   res.redirect(`/admin/items/${item.id}/indices`);
 });
 
-adminRouter.get('/items/:itemid/indices/:rowid/edit', (req, res) => {
+adminRouter.get('/items/:itemid/indices/:rowid/edit', requireAdmin, (req, res) => {
   res.locals.request.endpoint = 'admin.item_indices_edit';
   const item = store.getItemById(parseInt(req.params.itemid, 10));
   if (!item) {
@@ -654,7 +733,7 @@ adminRouter.get('/items/:itemid/indices/:rowid/edit', (req, res) => {
   res.render('admin_item_indices_form.html', { item, row, item_components: itemComponents });
 });
 
-adminRouter.post('/items/:itemid/indices/:rowid/edit', handleIndexUpload, (req, res) => {
+adminRouter.post('/items/:itemid/indices/:rowid/edit', requireAdmin, handleIndexUpload, async (req, res) => {
   const item = store.getItemById(parseInt(req.params.itemid, 10));
   if (!item) {
     res.status(404).send('Item not found');
@@ -687,10 +766,21 @@ adminRouter.post('/items/:itemid/indices/:rowid/edit', handleIndexUpload, (req, 
     return;
   }
 
+  const { uploads, rejected } = filesToPendingAttachments(req.files as Express.Multer.File[] | undefined);
+  if (rejected.length > 0) {
+    flashMessage(req, `Rejected invalid file(s): ${rejected.join(', ')}. Only valid PDF/image files are permitted.`, 'danger');
+    res.redirect(`/admin/items/${item.id}/indices/${row.id}/edit`);
+    return;
+  }
+
   store.updateItemIndex(item.id, row.id, { month, indices_json: indicesjson }, res.locals.current_user.id);
-  const newAttachments = filesToAttachments(req.files as Express.Multer.File[] | undefined);
+  const newAttachments = uploads.map((u) => u.meta);
   if (newAttachments.length > 0) {
     store.addIndexAttachments(item.id, row.id, newAttachments, res.locals.current_user.id);
+  }
+  await store.flushDbWrites();
+  if (uploads.length > 0 && isSqlConfigured()) {
+    await saveIndexAttachmentsInDb(row.id, uploads);
   }
   flashMessage(
     req,
@@ -702,17 +792,21 @@ adminRouter.post('/items/:itemid/indices/:rowid/edit', handleIndexUpload, (req, 
   res.redirect(`/admin/items/${item.id}/indices`);
 });
 
-adminRouter.post('/items/:itemid/indices/:rowid/attachments/:attid/delete', (req, res) => {
+adminRouter.post('/items/:itemid/indices/:rowid/attachments/:attid/delete', requireAdmin, async (req, res) => {
   const itemId = parseInt(req.params.itemid, 10);
   const rowId = parseInt(req.params.rowid, 10);
   const attId = String(req.params.attid || '');
   const removed = store.removeIndexAttachment(itemId, rowId, attId, res.locals.current_user.id);
   if (removed) {
-    const filePath = path.join(UPLOAD_DIR, path.basename(removed.stored_name));
-    try {
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-    } catch {
-      // ignore disk cleanup failure
+    await store.flushDbWrites();
+    await deleteAttachmentFromDb(removed.id).catch(() => undefined);
+    const resolved = path.resolve(UPLOAD_DIR, path.basename(removed.stored_name || ''));
+    if (resolved.startsWith(UPLOAD_DIR + path.sep)) {
+      try {
+        if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+      } catch {
+        // ignore legacy disk cleanup failure
+      }
     }
     flashMessage(req, `Removed attachment "${removed.original_name}".`, 'success');
   } else {
@@ -721,17 +815,19 @@ adminRouter.post('/items/:itemid/indices/:rowid/attachments/:attid/delete', (req
   res.redirect(`/admin/items/${itemId}/indices/${rowId}/edit`);
 });
 
-adminRouter.post('/items/:itemid/indices/:rowid/delete', (req, res) => {
+adminRouter.post('/items/:itemid/indices/:rowid/delete', requireAdmin, (req, res) => {
   const itemId = parseInt(req.params.itemid, 10);
   const rowId = parseInt(req.params.rowid, 10);
   const row = store.getItemIndexById(itemId, rowId);
   if (row && Array.isArray(row.attachments)) {
     for (const att of row.attachments) {
-      const filePath = path.join(UPLOAD_DIR, path.basename(att.stored_name));
-      try {
-        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-      } catch {
-        // ignore
+      const resolved = path.resolve(UPLOAD_DIR, path.basename(att.stored_name || ''));
+      if (resolved.startsWith(UPLOAD_DIR + path.sep)) {
+        try {
+          if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -742,7 +838,7 @@ adminRouter.post('/items/:itemid/indices/:rowid/delete', (req, res) => {
 
 // ── Bulk Monthly Indices Update ───────────────────────────────────────────
 
-adminRouter.get('/indices/bulk', (req, res) => {
+adminRouter.get('/indices/bulk', requireAdmin, (req, res) => {
   res.locals.request.endpoint = 'admin.indices_bulk';
   const items = store.getItems();
   const reqItemId = parseInt(String(req.query.itemid || ''), 10);
@@ -788,7 +884,7 @@ adminRouter.get('/indices/bulk', (req, res) => {
   });
 });
 
-adminRouter.get('/indices/bulk/template', (req, res) => {
+adminRouter.get('/indices/bulk/template', requireAdmin, async (req, res) => {
   const itemId = parseInt(String(req.query.itemid || ''), 10);
   const item = store.getItemById(itemId) || store.getItems()[0];
   if (!item) {
@@ -820,10 +916,9 @@ adminRouter.get('/indices/bulk/template', (req, res) => {
     sheetRows.push(sampleRow);
   }
 
-  const wb = XLSX.utils.book_new();
-  const ws = XLSX.utils.json_to_sheet(sheetRows, { header: ['Month', ...keys] });
-  XLSX.utils.book_append_sheet(wb, ws, 'MonthlyIndices');
-  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  const buf = await buildWorkbookBuffer([
+    { name: 'MonthlyIndices', rows: sheetRows, columns: ['Month', ...keys] },
+  ]);
   const safeSlug = (item.code || item.name || `item_${item.id}`).replace(/[^a-zA-Z0-9_-]+/g, '_');
 
   res.setHeader('Content-Disposition', `attachment; filename="indices_template_${safeSlug}.xlsx"`);
@@ -831,7 +926,7 @@ adminRouter.get('/indices/bulk/template', (req, res) => {
   res.send(buf);
 });
 
-adminRouter.post('/indices/bulk/save', (req, res) => {
+adminRouter.post('/indices/bulk/save', requireAdmin, (req, res) => {
   const itemId = parseInt(String(req.body.itemid || ''), 10);
   const item = store.getItemById(itemId);
   if (!item) {
@@ -898,7 +993,96 @@ adminRouter.post('/indices/bulk/save', (req, res) => {
   });
 });
 
-adminRouter.post('/indices/bulk/upload', handleBulkSheetUpload, (req, res) => {
+adminRouter.post('/indices/bulk/preview', requireAdmin, handleBulkSheetUpload, async (req, res) => {
+  const itemId = parseInt(String(req.body.itemid || ''), 10);
+  const item = store.getItemById(itemId);
+  if (!item) {
+    res.status(400).json({ ok: false, error: 'Please select a valid item.' });
+    return;
+  }
+  const file = req.file;
+  if (!file || !file.buffer) {
+    res.status(400).json({ ok: false, error: 'Please choose an Excel (.xlsx) or CSV file.' });
+    return;
+  }
+
+  try {
+    const rows = await parseSpreadsheetBuffer(file.buffer, file.originalname);
+    if (!rows.length) {
+      res.status(400).json({ ok: false, error: 'Uploaded file has no data rows.' });
+      return;
+    }
+
+    let toCreate = 0;
+    let toUpdate = 0;
+    let skipped = 0;
+    const warnings: string[] = [];
+    const previewRows: Array<{ month: string; status: 'New' | 'Update'; params: Record<string, number> }> = [];
+    const seenMonths = new Set<string>();
+
+    rows.forEach((rawRow, idx) => {
+      let monthKey: string | null = null;
+      for (const col of Object.keys(rawRow)) {
+        const lower = col.trim().toLowerCase();
+        if (lower === 'month' || lower === 'date' || lower === 'period' || lower === 'year-month' || lower === 'yyyy-mm') {
+          monthKey = col;
+          break;
+        }
+      }
+      if (!monthKey) monthKey = Object.keys(rawRow)[0] || null;
+      const monthStart = monthKey ? parseFlexibleMonthStart(rawRow[monthKey]) : null;
+      if (!monthStart) {
+        skipped += 1;
+        if (warnings.length < 8) warnings.push(`Row ${idx + 2}: unrecognized month "${String(monthKey ? rawRow[monthKey] : '')}"`);
+        return;
+      }
+
+      const cleanValues: Record<string, number> = {};
+      for (const [col, val] of Object.entries(rawRow)) {
+        if (col === monthKey) continue;
+        const key = col.trim();
+        if (!key || key.toUpperCase() === 'FIXED' || key.startsWith('__EMPTY')) continue;
+        if (val === '' || val === null || val === undefined) continue;
+        const num = Number(String(val).replace(/,/g, '').trim());
+        if (Number.isFinite(num)) cleanValues[key] = num;
+      }
+
+      if (Object.keys(cleanValues).length === 0) {
+        skipped += 1;
+        if (warnings.length < 8) warnings.push(`Row ${idx + 2} (${monthStart.slice(0, 7)}): no numeric index values`);
+        return;
+      }
+
+      const exists = Boolean(store.getItemIndexByMonth(item.id, monthStart)) || seenMonths.has(monthStart);
+      seenMonths.add(monthStart);
+      if (exists) toUpdate += 1;
+      else toCreate += 1;
+
+      if (previewRows.length < 10) {
+        previewRows.push({ month: monthStart.slice(0, 7), status: exists ? 'Update' : 'New', params: cleanValues });
+      }
+    });
+
+    res.json({
+      ok: true,
+      itemName: item.name,
+      fileName: file.originalname,
+      totalRows: rows.length,
+      toCreate,
+      toUpdate,
+      skipped,
+      warnings,
+      previewRows,
+    });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: `Failed to parse file: ${err instanceof Error ? err.message : 'Invalid spreadsheet format'}`,
+    });
+  }
+});
+
+adminRouter.post('/indices/bulk/upload', requireAdmin, handleBulkSheetUpload, async (req, res) => {
   const itemId = parseInt(String(req.body.itemid || ''), 10);
   const item = store.getItemById(itemId);
   if (!item) {
@@ -907,7 +1091,7 @@ adminRouter.post('/indices/bulk/upload', handleBulkSheetUpload, (req, res) => {
   }
   const file = req.file;
   if (!file || !file.buffer) {
-    respondBulk(req, res, { ok: false, message: 'Please choose an Excel (.xlsx / .xls) or CSV file.', category: 'danger', redirectUrl: `/admin/indices/bulk?itemid=${item.id}` });
+    respondBulk(req, res, { ok: false, message: 'Please choose an Excel (.xlsx) or CSV file.', category: 'danger', redirectUrl: `/admin/indices/bulk?itemid=${item.id}` });
     return;
   }
 
@@ -915,13 +1099,7 @@ adminRouter.post('/indices/bulk/upload', handleBulkSheetUpload, (req, res) => {
   const userId = res.locals.current_user.id;
 
   try {
-    const wb = XLSX.read(file.buffer, { type: 'buffer', cellDates: false });
-    const firstSheetName = wb.SheetNames[0];
-    if (!firstSheetName) {
-      respondBulk(req, res, { ok: false, message: 'Uploaded file contains no sheets.', category: 'danger', redirectUrl: `/admin/indices/bulk?itemid=${item.id}` });
-      return;
-    }
-    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[firstSheetName], { defval: '' });
+    const rows = await parseSpreadsheetBuffer(file.buffer, file.originalname);
     if (!rows.length) {
       respondBulk(req, res, { ok: false, message: 'Uploaded sheet has no data rows.', category: 'warning', redirectUrl: `/admin/indices/bulk?itemid=${item.id}` });
       return;
@@ -996,7 +1174,7 @@ adminRouter.post('/indices/bulk/upload', handleBulkSheetUpload, (req, res) => {
   }
 });
 
-adminRouter.post('/indices/bulk/month', (req, res) => {
+adminRouter.post('/indices/bulk/month', requireAdmin, (req, res) => {
   const monthStart = parseFlexibleMonthStart(req.body.month);
   if (!monthStart) {
     respondBulk(req, res, { ok: false, message: 'Please select a valid month (YYYY-MM).', category: 'danger', redirectUrl: '/admin/indices/bulk' });
@@ -1294,7 +1472,7 @@ adminRouter.get('/tenders', (_req, res) => {
   res.render('admin_tenders_list.html', { tenders });
 });
 
-adminRouter.get('/tenders/bulk', (_req, res) => {
+adminRouter.get('/tenders/bulk', requireAdmin, (_req, res) => {
   res.locals.request.endpoint = 'admin.tenders_bulk';
   const items = store.getItems();
   const tenders = store.getTenders();
@@ -1339,7 +1517,7 @@ adminRouter.get('/tenders/bulk', (_req, res) => {
   });
 });
 
-adminRouter.get('/tenders/bulk/template', (_req, res) => {
+adminRouter.get('/tenders/bulk/template', requireAdmin, async (_req, res) => {
   const items = store.getItems();
   const sampleItem1 = items[0]?.name || 'IGBT Propulsion System';
   const sampleItem2 = items[1]?.name || sampleItem1;
@@ -1400,20 +1578,138 @@ adminRouter.get('/tenders/bulk/template', (_req, res) => {
     },
   ];
 
-  const wb = XLSX.utils.book_new();
-  const ws = XLSX.utils.json_to_sheet(sampleRows, { header: headers });
-  XLSX.utils.book_append_sheet(wb, ws, 'TendersAndVendors');
-  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  const buf = await buildWorkbookBuffer([
+    { name: 'TendersAndVendors', rows: sampleRows, columns: headers },
+  ]);
 
   res.setHeader('Content-Disposition', 'attachment; filename="tenders_vendors_bulk_template.xlsx"');
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.send(buf);
 });
 
-adminRouter.post('/tenders/bulk/upload', handleBulkSheetUpload, (req, res) => {
+function normalizeTenderBulkRows(rawRows: Array<Record<string, unknown>>): BulkTenderVendorInput[] {
+  const pickCol = (row: Record<string, unknown>, aliases: string[]): unknown => {
+    for (const key of Object.keys(row)) {
+      const norm = key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+      if (aliases.includes(norm)) return row[key];
+    }
+    return '';
+  };
+
+  return rawRows.map((r) => ({
+    item: pickCol(r, ['item', 'itemname', 'itemcode', 'itemid']),
+    tender_no: pickCol(r, ['tenderno', 'tendernumber', 'tender', 'tendercode']),
+    basicrate: pickCol(r, ['basicrate', 'rate', 'unitrate', 'basicrateperunit', 'tenderbasicrate']),
+    pvcbasedate: pickCol(r, ['pvcbasedate', 'basedate', 'tenderbasedate', 'date']),
+    freightrateperunit: pickCol(r, ['freight', 'tenderfreight', 'freightperunit', 'freightrate', 'freightrateperunit']),
+    gst_rate: pickCol(r, ['gst', 'gstpct', 'gstrate', 'gstpercent', 'tax', 'taxrate']),
+    vendor_name: pickCol(r, ['vendorname', 'vendor', 'firm', 'firmname', 'supplier', 'suppliername']),
+    po_no: pickCol(r, ['pono', 'ponumber', 'po', 'contractno', 'orderno']),
+    cif: pickCol(r, ['cif', 'cifvalue', 'cifamount']),
+    vendor_freight: pickCol(r, ['vendorfreight', 'vendorfreightperunit', 'vfreight']),
+    currency: pickCol(r, ['currency', 'curr', 'cifcurrency']),
+  }));
+}
+
+adminRouter.post('/tenders/bulk/preview', requireAdmin, handleBulkSheetUpload, async (req, res) => {
   const file = req.file;
   if (!file || !file.buffer) {
-    respondBulk(req, res, { ok: false, message: 'Please choose an Excel (.xlsx / .xls) or CSV file.', category: 'danger', redirectUrl: '/admin/tenders/bulk' });
+    res.status(400).json({ ok: false, error: 'Please choose an Excel (.xlsx) or CSV file.' });
+    return;
+  }
+
+  const fallbackItemRaw = parseInt(String(req.body.default_itemid || ''), 10);
+  const fallbackItemId = Number.isFinite(fallbackItemRaw) ? fallbackItemRaw : null;
+
+  try {
+    const rawRows = await parseSpreadsheetBuffer(file.buffer, file.originalname);
+    if (!rawRows.length) {
+      res.status(400).json({ ok: false, error: 'Uploaded file has no data rows.' });
+      return;
+    }
+
+    const normalized = normalizeTenderBulkRows(rawRows);
+    let tendersToCreate = 0;
+    let tendersToUpdate = 0;
+    let vendorEntries = 0;
+    let skipped = 0;
+    const warnings: string[] = [];
+    const seenTenders = new Set<string>();
+    const previewRows: Array<{
+      tenderNo: string;
+      itemName: string;
+      basicRate: number | null;
+      baseDate: string;
+      vendorName: string;
+      status: 'New' | 'Update';
+    }> = [];
+
+    normalized.forEach((row, idx) => {
+      const tenderNo = String(row.tender_no ?? '').trim();
+      if (!tenderNo) {
+        skipped += 1;
+        if (warnings.length < 8) warnings.push(`Row ${idx + 2}: missing Tender No`);
+        return;
+      }
+
+      const existing = store.getTenderByNo(tenderNo);
+      const resolvedItem = resolveItemForBulk(row.item, fallbackItemId);
+      if (!existing && !resolvedItem) {
+        skipped += 1;
+        if (warnings.length < 8) warnings.push(`Row ${idx + 2} (${tenderNo}): item "${String(row.item || '')}" not matched`);
+        return;
+      }
+
+      const key = tenderNo.toLowerCase();
+      if (!seenTenders.has(key)) {
+        seenTenders.add(key);
+        if (existing) tendersToUpdate += 1;
+        else tendersToCreate += 1;
+      }
+
+      const vendorName = String(row.vendor_name ?? '').trim();
+      if (vendorName) vendorEntries += 1;
+
+      const parsedDate = parseFlexibleDateYMD(row.pvcbasedate);
+      if (row.pvcbasedate && !parsedDate && warnings.length < 8) {
+        warnings.push(`Row ${idx + 2} (${tenderNo}): invalid base date "${String(row.pvcbasedate)}"`);
+      }
+
+      if (previewRows.length < 10) {
+        previewRows.push({
+          tenderNo,
+          itemName: resolvedItem?.name || store.getItemById(existing?.item_id || 0)?.name || '',
+          basicRate: parseOptionalNumber(row.basicrate),
+          baseDate: parsedDate || '',
+          vendorName,
+          status: existing ? 'Update' : 'New',
+        });
+      }
+    });
+
+    res.json({
+      ok: true,
+      fileName: file.originalname,
+      totalRows: rawRows.length,
+      tendersToCreate,
+      tendersToUpdate,
+      vendorEntries,
+      skipped,
+      warnings,
+      previewRows,
+    });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: `Failed to parse file: ${err instanceof Error ? err.message : 'Invalid spreadsheet format'}`,
+    });
+  }
+});
+
+adminRouter.post('/tenders/bulk/upload', requireAdmin, handleBulkSheetUpload, async (req, res) => {
+  const file = req.file;
+  if (!file || !file.buffer) {
+    respondBulk(req, res, { ok: false, message: 'Please choose an Excel (.xlsx) or CSV file.', category: 'danger', redirectUrl: '/admin/tenders/bulk' });
     return;
   }
 
@@ -1422,40 +1718,13 @@ adminRouter.post('/tenders/bulk/upload', handleBulkSheetUpload, (req, res) => {
   const userId = res.locals.current_user.id;
 
   try {
-    const wb = XLSX.read(file.buffer, { type: 'buffer', cellDates: false });
-    const firstSheetName = wb.SheetNames[0];
-    if (!firstSheetName) {
-      respondBulk(req, res, { ok: false, message: 'Uploaded file contains no sheets.', category: 'danger', redirectUrl: '/admin/tenders/bulk' });
-      return;
-    }
-    const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[firstSheetName], { defval: '' });
+    const rawRows = await parseSpreadsheetBuffer(file.buffer, file.originalname);
     if (!rawRows.length) {
       respondBulk(req, res, { ok: false, message: 'Uploaded sheet has no data rows.', category: 'warning', redirectUrl: '/admin/tenders/bulk' });
       return;
     }
 
-    const pickCol = (row: Record<string, unknown>, aliases: string[]): unknown => {
-      for (const key of Object.keys(row)) {
-        const norm = key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
-        if (aliases.includes(norm)) return row[key];
-      }
-      return '';
-    };
-
-    const normalizedRows: BulkTenderVendorInput[] = rawRows.map((r) => ({
-      item: pickCol(r, ['item', 'itemname', 'itemcode', 'itemid']),
-      tender_no: pickCol(r, ['tenderno', 'tendernumber', 'tender', 'tendercode']),
-      basicrate: pickCol(r, ['basicrate', 'rate', 'unitrate', 'basicrateperunit', 'tenderbasicrate']),
-      pvcbasedate: pickCol(r, ['pvcbasedate', 'basedate', 'tenderbasedate', 'date']),
-      freightrateperunit: pickCol(r, ['freight', 'tenderfreight', 'freightperunit', 'freightrate', 'freightrateperunit']),
-      gst_rate: pickCol(r, ['gst', 'gstpct', 'gstrate', 'gstpercent', 'tax', 'taxrate']),
-      vendor_name: pickCol(r, ['vendorname', 'vendor', 'firm', 'firmname', 'supplier', 'suppliername']),
-      po_no: pickCol(r, ['pono', 'ponumber', 'po', 'contractno', 'orderno']),
-      cif: pickCol(r, ['cif', 'cifvalue', 'cifamount']),
-      vendor_freight: pickCol(r, ['vendorfreight', 'vendorfreightperunit', 'vfreight']),
-      currency: pickCol(r, ['currency', 'curr', 'cifcurrency']),
-    }));
-
+    const normalizedRows = normalizeTenderBulkRows(rawRows);
     const stats = processBulkTenderVendorRows(normalizedRows, fallbackItemId, userId);
     if (
       stats.tendersCreated === 0 &&
@@ -1490,7 +1759,7 @@ adminRouter.post('/tenders/bulk/upload', handleBulkSheetUpload, (req, res) => {
   }
 });
 
-adminRouter.post('/tenders/bulk/save', (req, res) => {
+adminRouter.post('/tenders/bulk/save', requireAdmin, (req, res) => {
   const fallbackItemRaw = parseInt(String(req.body.default_itemid || ''), 10);
   const fallbackItemId = Number.isFinite(fallbackItemRaw) ? fallbackItemRaw : null;
   const userId = res.locals.current_user.id;
@@ -1531,13 +1800,13 @@ adminRouter.post('/tenders/bulk/save', (req, res) => {
   });
 });
 
-adminRouter.get('/tenders/new', (_req, res) => {
+adminRouter.get('/tenders/new', requireAdmin, (_req, res) => {
   res.locals.request.endpoint = 'admin.tenders_new';
   const items = store.getItems();
   res.render('admin_tenders_form.html', { tender: null, items });
 });
 
-adminRouter.post('/tenders/new', (req, res) => {
+adminRouter.post('/tenders/new', requireAdmin, (req, res) => {
   const itemid = parseInt(String(req.body.itemid || ''), 10);
   const tenderno = String(req.body.tenderno || '').trim();
   if (isNaN(itemid) || !tenderno) {
@@ -1566,7 +1835,7 @@ adminRouter.post('/tenders/new', (req, res) => {
   res.redirect('/admin/tenders');
 });
 
-adminRouter.get('/tenders/:tenderid/edit', (req, res) => {
+adminRouter.get('/tenders/:tenderid/edit', requireAdmin, (req, res) => {
   res.locals.request.endpoint = 'admin.tenders_edit';
   const tender = store.getTenderById(parseInt(req.params.tenderid, 10));
   if (!tender) {
@@ -1577,7 +1846,7 @@ adminRouter.get('/tenders/:tenderid/edit', (req, res) => {
   res.render('admin_tenders_form.html', { tender, items });
 });
 
-adminRouter.post('/tenders/:tenderid/edit', (req, res) => {
+adminRouter.post('/tenders/:tenderid/edit', requireAdmin, (req, res) => {
   const tenderId = parseInt(req.params.tenderid, 10);
   const tender = store.getTenderById(tenderId);
   if (!tender) {
@@ -1614,7 +1883,7 @@ adminRouter.post('/tenders/:tenderid/edit', (req, res) => {
   res.redirect('/admin/tenders');
 });
 
-adminRouter.post('/tenders/:tenderid/delete', (req, res) => {
+adminRouter.post('/tenders/:tenderid/delete', requireAdmin, (req, res) => {
   const tenderId = parseInt(req.params.tenderid, 10);
   store.deleteTender(tenderId, res.locals.current_user.id);
   flashMessage(req, 'Tender and its vendors deleted.', 'success');
@@ -1634,7 +1903,7 @@ adminRouter.get('/tenders/:tenderid/vendors', (req, res) => {
   res.render('admin_tender_vendors_list.html', { tender, rows });
 });
 
-adminRouter.get('/tenders/:tenderid/vendors/new', (req, res) => {
+adminRouter.get('/tenders/:tenderid/vendors/new', requireAdmin, (req, res) => {
   res.locals.request.endpoint = 'admin.tender_vendors_new';
   const tender = store.getTenderById(parseInt(req.params.tenderid, 10));
   if (!tender) {
@@ -1644,7 +1913,7 @@ adminRouter.get('/tenders/:tenderid/vendors/new', (req, res) => {
   res.render('admin_tender_vendor_form.html', { tender, row: null });
 });
 
-adminRouter.post('/tenders/:tenderid/vendors/new', (req, res) => {
+adminRouter.post('/tenders/:tenderid/vendors/new', requireAdmin, (req, res) => {
   const tender = store.getTenderById(parseInt(req.params.tenderid, 10));
   if (!tender) {
     res.status(404).send('Tender not found');
@@ -1676,7 +1945,7 @@ adminRouter.post('/tenders/:tenderid/vendors/new', (req, res) => {
   res.redirect(`/admin/tenders/${tender.id}/vendors`);
 });
 
-adminRouter.get('/tenders/:tenderid/vendors/:rowid/edit', (req, res) => {
+adminRouter.get('/tenders/:tenderid/vendors/:rowid/edit', requireAdmin, (req, res) => {
   res.locals.request.endpoint = 'admin.tender_vendors_edit';
   const tender = store.getTenderById(parseInt(req.params.tenderid, 10));
   if (!tender) {
@@ -1691,7 +1960,7 @@ adminRouter.get('/tenders/:tenderid/vendors/:rowid/edit', (req, res) => {
   res.render('admin_tender_vendor_form.html', { tender, row });
 });
 
-adminRouter.post('/tenders/:tenderid/vendors/:rowid/edit', (req, res) => {
+adminRouter.post('/tenders/:tenderid/vendors/:rowid/edit', requireAdmin, (req, res) => {
   const tender = store.getTenderById(parseInt(req.params.tenderid, 10));
   if (!tender) {
     res.status(404).send('Tender not found');
@@ -1730,7 +1999,7 @@ adminRouter.post('/tenders/:tenderid/vendors/:rowid/edit', (req, res) => {
   res.redirect(`/admin/tenders/${tender.id}/vendors`);
 });
 
-adminRouter.post('/tenders/:tenderid/vendors/:rowid/delete', (req, res) => {
+adminRouter.post('/tenders/:tenderid/vendors/:rowid/delete', requireAdmin, (req, res) => {
   const tenderId = parseInt(req.params.tenderid, 10);
   const rowId = parseInt(req.params.rowid, 10);
   store.deleteTenderVendor(tenderId, rowId, res.locals.current_user.id);
@@ -1892,7 +2161,13 @@ adminRouter.get('/audit_logs', requireAdmin, (_req, res) => {
   res.render('admin_audit_logs.html', { logs });
 });
 
-// ── Database Backup Export ────────────────────────────────────────────────
+// ── Database Backup Export & Restore ──────────────────────────────────────
+
+adminRouter.get('/backups', requireAdmin, (_req, res) => {
+  res.locals.request.endpoint = 'admin.backups';
+  const stats = store.getStats();
+  res.render('admin_backups.html', { stats });
+});
 
 adminRouter.get('/backup_now', requireAdmin, (_req, res) => {
   const snapshot = store.exportBackup();
@@ -1901,3 +2176,38 @@ adminRouter.get('/backup_now', requireAdmin, (_req, res) => {
   res.setHeader('Content-Type', 'application/json');
   res.send(JSON.stringify(snapshot, null, 2));
 });
+
+adminRouter.post(
+  '/backup_restore',
+  requireAdmin,
+  backupJsonUpload.single('backup_file'),
+  async (req, res) => {
+    const file = req.file;
+    if (!file || !file.buffer) {
+      flashMessage(req, 'Please choose a backup JSON file to restore.', 'danger');
+      res.redirect('/admin/backups');
+      return;
+    }
+
+    try {
+      const parsed = JSON.parse(file.buffer.toString('utf-8')) as {
+        data?: RestoreBackupPayload;
+      } & RestoreBackupPayload;
+      const dataNode: RestoreBackupPayload = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+      const summary = await restoreMasterDataInDb(dataNode, res.locals.current_user.id);
+      await store.syncFromDatabase();
+      flashMessage(
+        req,
+        `Backup restored: ${summary.itemsUpserted} item(s), ${summary.indicesUpserted} index row(s), ${summary.tendersUpserted} tender(s), ${summary.vendorsUpserted} vendor(s).`,
+        'success'
+      );
+    } catch (err) {
+      flashMessage(
+        req,
+        err instanceof Error ? err.message : 'Invalid backup file. Restore failed.',
+        'danger'
+      );
+    }
+    res.redirect('/admin/backups');
+  }
+);

@@ -1,6 +1,6 @@
 import express from 'express';
 import multer from 'multer';
-import * as XLSX from 'xlsx';
+import { buildWorkbookBuffer, parseSpreadsheetBuffer } from '../excelHelper.js';
 import {
   calculateForItem,
   formatDateDDMMYYYY,
@@ -56,9 +56,9 @@ function normalizeExcelDate(val: unknown): string | null {
     return val.toISOString().slice(0, 10);
   }
   if (typeof val === 'number' && val > 20000 && val < 90000) {
-    const parsed = XLSX.SSF.parse_date_code(val);
-    if (parsed) {
-      return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+    const dt = new Date(Math.round((val - 25569) * 86400 * 1000));
+    if (!isNaN(dt.getTime())) {
+      return dt.toISOString().slice(0, 10);
     }
   }
   const dt = parseDateYMD(String(val));
@@ -473,7 +473,7 @@ pvcRouter.get('/calc/:calcid', requireLogin, (req, res) => {
 
 // ── Export Single Calculation to Excel ───────────────────────────────────
 
-pvcRouter.get('/calc/:calcid/excel', requireLogin, (req, res) => {
+pvcRouter.get('/calc/:calcid/excel', requireLogin, async (req, res) => {
   const calcId = parseInt(req.params.calcid, 10);
   const calc = store.getPVCResultById(calcId);
   const currentUser = res.locals.current_user;
@@ -549,19 +549,20 @@ pvcRouter.get('/calc/:calcid/excel', requireLogin, (req, res) => {
     scenario: v.scenario ? SC_MAP[String(v.scenario)] || v.scenario : v.scenario,
   }));
 
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([maindata]), 'PVC Result');
+  const sheets: Array<{ name: string; rows: Array<Record<string, unknown>> }> = [
+    { name: 'PVC Result', rows: [maindata] },
+  ];
   if (sadata.length > 0) {
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sadata), 'Scenario Amounts');
+    sheets.push({ name: 'Scenario Amounts', rows: sadata });
   }
   if (sddata.length > 0) {
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sddata), 'Index Details');
+    sheets.push({ name: 'Index Details', rows: sddata });
   }
   if (igbtvendors.length > 0) {
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(igbtvendors), 'IGBT Vendors');
+    sheets.push({ name: 'IGBT Vendors', rows: igbtvendors });
   }
 
-  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  const buf = await buildWorkbookBuffer(sheets);
   res.setHeader('Content-Disposition', `attachment; filename="PVC_Calc_${calc.id}.xlsx"`);
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.send(buf);
@@ -575,7 +576,7 @@ pvcRouter.get('/bulk_calculator', requireLogin, (_req, res) => {
   res.render('bulk_pvc_calculator.html', { items });
 });
 
-pvcRouter.post('/bulk_calculate', requireLogin, upload.single('data_file'), (req, res) => {
+pvcRouter.post('/bulk_calculate', requireLogin, upload.single('data_file'), async (req, res) => {
   if (!req.file) {
     flashMessage(req, 'A data file is required.', 'danger');
     res.redirect('/pvc/bulk_calculator');
@@ -584,9 +585,7 @@ pvcRouter.post('/bulk_calculate', requireLogin, upload.single('data_file'), (req
 
   let rawRows: Array<Record<string, unknown>> = [];
   try {
-    const wb = XLSX.read(req.file.buffer, { type: 'buffer', cellDates: true });
-    const firstSheet = wb.SheetNames[0];
-    rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[firstSheet], { defval: null });
+    rawRows = await parseSpreadsheetBuffer(req.file.buffer, req.file.originalname);
   } catch (err) {
     flashMessage(req, `Error reading the data file: ${err instanceof Error ? err.message : String(err)}`, 'danger');
     res.redirect('/pvc/bulk_calculator');
@@ -754,9 +753,7 @@ pvcRouter.post('/bulk_calculate', requireLogin, upload.single('data_file'), (req
     }
   }
 
-  const outWb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(outWb, XLSX.utils.json_to_sheet(results), 'Bulk_PVC_Results');
-  const buf = XLSX.write(outWb, { type: 'buffer', bookType: 'xlsx' });
+  const buf = await buildWorkbookBuffer([{ name: 'Bulk_PVC_Results', rows: results }]);
   const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const safeName = lastItemName.replace(/[^A-Za-z0-9_-]/g, '_');
 

@@ -136,6 +136,9 @@
     </div>
 
     <form method="post" action="{{ url_for('auth.login') }}">
+      {% if next_url %}
+        <input type="hidden" name="next" value="{{ next_url }}">
+      {% endif %}
       <div class="mb-3">
         <label class="form-label" for="loginUsername">Username</label>
         <input id="loginUsername" type="text" name="username" class="form-control" value="{{ entered_username or '' }}" placeholder="Username" autocomplete="username" required autofocus>
@@ -154,10 +157,17 @@
       </button>
     </form>
 
+    {% if needs_admin_setup %}
+    <div class="d-flex justify-content-between align-items-center mt-4 pt-3 border-top small">
+      <span class="text-muted">First-time setup</span>
+      <a href="{{ url_for('auth.register') }}" class="fw-semibold text-decoration-none">Create initial admin account</a>
+    </div>
+    {% elif allow_public_registration %}
     <div class="d-flex justify-content-between align-items-center mt-4 pt-3 border-top small">
       <span class="text-muted">New user?</span>
       <a href="{{ url_for('auth.register') }}" class="fw-semibold text-decoration-none">Create an account</a>
     </div>
+    {% endif %}
   </div>
 </div>
 {% endblock %}
