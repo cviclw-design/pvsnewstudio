@@ -152,7 +152,7 @@ authRouter.post('/auth/google', loginRateLimit, async (req, res) => {
 
     if (isSqlConfigured()) {
       const dbUser = await getOrCreateFirebaseUser(decoded.uid, emailLower, displayName, isOwnerAdmin);
-      await store.syncFromDatabase();
+      await store.syncFromDatabase(true);
       userId = dbUser.id;
       username = dbUser.username;
       isAdmin = dbUser.isAdmin;

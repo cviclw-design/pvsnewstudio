@@ -176,7 +176,7 @@ export function configureNunjucks(app: Express | null, templatesDir: string): nu
   const env = nunjucks.configure(path.resolve(templatesDir), {
     autoescape: true,
     express: app ?? undefined,
-    noCache: process.env.NODE_ENV !== 'production',
+    noCache: process.env.NUNJUCKS_NO_CACHE === 'true',
   });
 
   // Flask-compatible globals

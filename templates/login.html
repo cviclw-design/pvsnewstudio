@@ -89,6 +89,7 @@
     src="/src/assets/images/auth_backdrop_1795577314191.jpg"
     alt="Architectural glass and steel backdrop"
     class="auth-bg-img"
+    decoding="async"
     referrerpolicy="no-referrer"
   >
   <div class="auth-scrim"></div>
@@ -98,6 +99,9 @@
       <img
         src="/src/assets/images/brand_mark_1795577313953.jpg"
         alt="PVC Calculation Studio mark"
+        width="44"
+        height="44"
+        decoding="async"
         style="width:44px;height:44px;border-radius:10px;object-fit:cover;border:1px solid #e2e8f0;"
         referrerpolicy="no-referrer"
       >
@@ -170,4 +174,8 @@
     {% endif %}
   </div>
 </div>
+{% endblock %}
+
+{% block extrajs %}
+<script src="{{ url_for('static', filename='js/firebase-sync.js') }}" defer></script>
 {% endblock %}

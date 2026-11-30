@@ -311,6 +311,9 @@ class MemoryStore {
   private state: StoreState;
   private fallbackPendingDbOps: PendingDbOp[] = [];
   private loadInFlight: Promise<void> | null = null;
+  private hasLoadedFromDb = false;
+  private lastSyncedAt = 0;
+  private readonly syncCacheTtlMs = 20_000;
 
   constructor() {
     this.state = isSqlConfigured() ? createInitialState() : this.load();
@@ -385,14 +388,17 @@ class MemoryStore {
   }
 
   // ── Cloud SQL PostgreSQL Sync Bridge ──────────────────────────────────
-  public async syncFromDatabase(): Promise<void> {
+  public async syncFromDatabase(force = false): Promise<void> {
     if (!isSqlConfigured()) return;
     if (this.pendingDbOps.length > 0) {
       await this.flushDbWrites();
     }
+    if (!force && this.hasLoadedFromDb && Date.now() - this.lastSyncedAt < this.syncCacheTtlMs) {
+      return;
+    }
     if (this.loadInFlight) {
       await this.loadInFlight;
-      return;
+      if (!force) return;
     }
     const run = async (): Promise<void> => {
       const dataset = await loadWorkspaceFromDb(() => createInitialState());
@@ -405,6 +411,8 @@ class MemoryStore {
       this.state.pvcResults = dataset.pvcResults;
       this.state.auditLogs = dataset.auditLogs;
       this.recomputeNextIds();
+      this.hasLoadedFromDb = true;
+      this.lastSyncedAt = Date.now();
     };
     this.loadInFlight = run().finally(() => {
       this.loadInFlight = null;
@@ -425,6 +433,8 @@ class MemoryStore {
     const ops = queue.splice(0, queue.length);
     await commitPendingOpsToDb(ops);
     this.recomputeNextIds();
+    this.hasLoadedFromDb = true;
+    this.lastSyncedAt = Date.now();
   }
 
   public logAudit(

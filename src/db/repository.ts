@@ -64,25 +64,24 @@ export async function loadWorkspaceFromDb(seedProvider: () => WorkspaceDataset):
   if (!isSqlConfigured()) return null;
 
   try {
-    const [userRows, itemRows] = await Promise.all([
-      db.select().from(users).orderBy(asc(users.id)),
-      db.select().from(items).orderBy(asc(items.id)),
-    ]);
+    const fetchAll = () =>
+      Promise.all([
+        db.select().from(users).orderBy(asc(users.id)),
+        db.select().from(items).orderBy(asc(items.id)),
+        db.select().from(itemIndices).orderBy(asc(itemIndices.id)),
+        db.select().from(tenders).orderBy(asc(tenders.id)),
+        db.select().from(tenderVendors).orderBy(asc(tenderVendors.id)),
+        db.select().from(pvcResults).orderBy(asc(pvcResults.id)),
+        db.select().from(auditLogs).orderBy(desc(auditLogs.id)).limit(500),
+      ]);
+
+    let [allUsers, allItems, allIndices, allTenders, allVendors, allResults, recentLogsDesc] = await fetchAll();
 
     // Seed initial baseline data ONCE when the PostgreSQL database is brand new (empty users & items)
-    if (userRows.length === 0 && itemRows.length === 0) {
+    if (allUsers.length === 0 && allItems.length === 0) {
       await seedInitialWorkspaceInDb(seedProvider());
+      [allUsers, allItems, allIndices, allTenders, allVendors, allResults, recentLogsDesc] = await fetchAll();
     }
-
-    const [allUsers, allItems, allIndices, allTenders, allVendors, allResults, recentLogsDesc] = await Promise.all([
-      db.select().from(users).orderBy(asc(users.id)),
-      db.select().from(items).orderBy(asc(items.id)),
-      db.select().from(itemIndices).orderBy(asc(itemIndices.id)),
-      db.select().from(tenders).orderBy(asc(tenders.id)),
-      db.select().from(tenderVendors).orderBy(asc(tenderVendors.id)),
-      db.select().from(pvcResults).orderBy(asc(pvcResults.id)),
-      db.select().from(auditLogs).orderBy(desc(auditLogs.id)).limit(500),
-    ]);
     const allLogs = [...recentLogsDesc].reverse();
 
     return {

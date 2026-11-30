@@ -2,6 +2,7 @@ import 'dotenv/config';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import express, { NextFunction, Request, Response } from 'express';
+import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import session from 'express-session';
 import connectPgSimple from 'connect-pg-simple';
@@ -41,6 +42,34 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
+// Fast zero-DB endpoints (health check, favicon, blocked uploads, and cached static assets)
+// Registered BEFORE session() and PostgreSQL sync so assets never incur database latency.
+app.get('/healthz', (_req, res) => {
+  res.json({ status: 'ok', app: 'PVC Calculation Studio' });
+});
+
+app.get('/favicon.ico', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.status(204).end();
+});
+
+// Block unauthenticated public static access to /static/uploads; proof files are served via authenticated /admin/attachments/:attid
+app.use('/static/uploads', (_req, res) => {
+  res.status(403).send('Forbidden');
+});
+
+app.use(compression({ threshold: 1024 }));
+
+// Static assets with 7-day browser caching & ETag revalidation
+const staticOptions = { maxAge: '7d', etag: true, lastModified: true };
+app.use('/static', express.static(path.join(ROOT_DIR, 'static'), staticOptions));
+app.use('/src/assets', express.static(path.join(ROOT_DIR, 'src/assets'), staticOptions));
+
+// Fast 404 for missing static assets so they never fall through to PostgreSQL session/data queries
+app.use(['/static', '/src/assets'], (_req, res) => {
+  res.status(404).send('Asset not found');
+});
+
 // Ensure all HTTPS cookies include SameSite=None; Secure; Partitioned (CHIPS)
 // so cross-origin preview iframes and standalone production HTTPS domains preserve cookies cleanly.
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -78,6 +107,8 @@ app.use(express.json({ limit: '15mb' }));
 app.use(cookieParser());
 
 // Persistent PostgreSQL-backed session store (lazy, zero startup probes or background timers)
+// Wrapped with a short 30s in-memory read cache so authenticated page navigations avoid
+// repeated cross-region Cloud SQL round-trips while still persisting every write/logout to PostgreSQL.
 const PgSessionStore = connectPgSimple(session);
 const sessionStore = isSqlConfigured()
   ? new PgSessionStore({
@@ -87,6 +118,59 @@ const sessionStore = isSqlConfigured()
       pruneSessionInterval: false,
     })
   : undefined;
+
+if (sessionStore) {
+  const SESSION_CACHE_TTL_MS = 30_000;
+  const MAX_SESSION_CACHE_ENTRIES = 500;
+  const sessionReadCache = new Map<string, { data: session.SessionData | null; expiresAt: number }>();
+
+  const origGet = sessionStore.get.bind(sessionStore);
+  const origSet = sessionStore.set.bind(sessionStore);
+  const origDestroy = sessionStore.destroy.bind(sessionStore);
+
+  sessionStore.get = (sid: string, callback: (err: unknown, session?: session.SessionData | null) => void) => {
+    const cached = sessionReadCache.get(sid);
+    if (cached && cached.expiresAt > Date.now()) {
+      const cloned = cached.data ? (JSON.parse(JSON.stringify(cached.data)) as session.SessionData) : null;
+      callback(null, cloned);
+      return;
+    }
+    origGet(sid, (err, sess) => {
+      if (!err) {
+        if (sessionReadCache.size >= MAX_SESSION_CACHE_ENTRIES) {
+          sessionReadCache.clear();
+        }
+        sessionReadCache.set(sid, {
+          data: sess ? (JSON.parse(JSON.stringify(sess)) as session.SessionData) : null,
+          expiresAt: Date.now() + SESSION_CACHE_TTL_MS,
+        });
+      }
+      callback(err, sess);
+    });
+  };
+
+  sessionStore.set = (sid: string, sess: session.SessionData, callback?: (err?: unknown) => void) => {
+    origSet(sid, sess, (err) => {
+      if (!err) {
+        if (sessionReadCache.size >= MAX_SESSION_CACHE_ENTRIES) {
+          sessionReadCache.clear();
+        }
+        sessionReadCache.set(sid, {
+          data: JSON.parse(JSON.stringify(sess)) as session.SessionData,
+          expiresAt: Date.now() + SESSION_CACHE_TTL_MS,
+        });
+      } else {
+        sessionReadCache.delete(sid);
+      }
+      if (callback) callback(err);
+    });
+  };
+
+  sessionStore.destroy = (sid: string, callback?: (err?: unknown) => void) => {
+    sessionReadCache.delete(sid);
+    origDestroy(sid, callback);
+  };
+}
 
 app.use(
   session({
@@ -113,15 +197,6 @@ app.use((req, _res, next) => {
   }
   next();
 });
-
-// Block unauthenticated public static access to /static/uploads; proof files are served via authenticated /admin/attachments/:attid
-app.use('/static/uploads', (_req, res) => {
-  res.status(403).send('Forbidden');
-});
-
-// Static assets (CSS, JS, generated UI graphics)
-app.use('/static', express.static(path.join(ROOT_DIR, 'static')));
-app.use('/src/assets', express.static(path.join(ROOT_DIR, 'src/assets')));
 
 // Configure Nunjucks template engine
 configureNunjucks(app, path.join(ROOT_DIR, 'templates'));
@@ -247,8 +322,10 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   };
 
   res.locals.get_flashed_messages = (_withCategories = true) => {
-    const sessionFlashes = req.session?.flashes ? [...req.session.flashes] : [];
-    if (req.session) req.session.flashes = [];
+    const sessionFlashes = req.session?.flashes && req.session.flashes.length > 0 ? [...req.session.flashes] : [];
+    if (req.session && sessionFlashes.length > 0) {
+      req.session.flashes = [];
+    }
     const userFlashes = consumeUserFlashes(user?.id);
     if (sessionFlashes.length > 0) return sessionFlashes;
     return userFlashes;
@@ -262,11 +339,6 @@ app.use('/', authRouter);
 app.use('/', mainRouter);
 app.use('/pvc', pvcRouter);
 app.use('/admin', adminRouter);
-
-// Health check
-app.get('/healthz', (_req, res) => {
-  res.json({ status: 'ok', app: 'PVC Calculation Studio' });
-});
 
 // 404 handler
 app.use((_req, res) => {

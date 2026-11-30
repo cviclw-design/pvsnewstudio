@@ -2263,7 +2263,7 @@ adminRouter.post(
       } & RestoreBackupPayload;
       const dataNode: RestoreBackupPayload = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
       const summary = await restoreMasterDataInDb(dataNode, res.locals.current_user.id);
-      await store.syncFromDatabase();
+      await store.syncFromDatabase(true);
       flashMessage(
         req,
         `Backup restored: ${summary.itemsUpserted} item(s), ${summary.indicesUpserted} index row(s), ${summary.tendersUpserted} tender(s), ${summary.vendorsUpserted} vendor(s).`,
